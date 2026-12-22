@@ -90,13 +90,13 @@ Pode-se passar vários arquivos na mesma execução; tudo é combinado.
 
 | Tipo | O que é lido |
 |---|---|
-| **qkview** (`.qkview`, `.tar.gz`) | `config/bigip.conf` e `config/partitions/*/bigip.conf` de dentro do pacote |
-| **Diretório** | todos os arquivos `bigip.conf` encontrados recursivamente |
+| **qkview** (`.qkview`, `.tar.gz`) | `bigip.conf` e `bigip_base.conf` de `config/` e `config/partitions/*/` |
+| **Diretório** | todos os arquivos `bigip.conf` e `bigip_base.conf` encontrados recursivamente |
 | **Arquivo `.conf`** | lido diretamente |
 
-Objetos interpretados: `ltm virtual`, `pool`, `node`, `policy`, `rule` (iRules), `data-group`, `profile`, `monitor`, `persistence` e `snatpool`. Partições são respeitadas (`/Particao/objeto`); referências sem caminho são resolvidas na partição do VS e, se não existirem, em `/Common`.
+Objetos interpretados: `ltm virtual`, `pool`, `node`, `policy`, `rule` (iRules), `data-group`, `profile`, `monitor`, `persistence` e `snatpool`; para a proteção, políticas AFM (com rule-lists, address-lists e port-lists), políticas ASM, perfis DoS e de bots, IP Intelligence e route domains. Partições são respeitadas (`/Particao/objeto`); referências sem caminho são resolvidas na partição do VS e, se não existirem, em `/Common`.
 
-> **Como obter:** gere o qkview pela GUI (*System › Support › New Support Snapshot*) ou via `tmsh`/`qkview`. Alternativamente, copie `/config/bigip.conf` e `/config/partitions/*/bigip.conf` do equipamento.
+> **Como obter:** gere o qkview pela GUI (*System › Support › New Support Snapshot*) ou via `tmsh`/`qkview`. Alternativamente, copie `/config/bigip.conf`, `/config/bigip_base.conf` (route domains e módulos provisionados) e `/config/partitions/*/bigip.conf` do equipamento.
 
 ### 3.2 NAT de entrada — `--nat` (opcional)
 
@@ -213,10 +213,23 @@ A tela tem três colunas:
 - **Exportar PNG**: salva a imagem do fluxo atual em alta resolução.
 
 **Direita — detalhes**
+- Em cada VS, no topo: **Pontos desprotegidos** (com gravidade), **Camadas de proteção** e as **regras do AFM** na ordem de avaliação. Ver [Proteção de cada VS](#proteção-de-cada-vs).
 - Campos do objeto selecionado (perfis, certificados, persistência, SNAT, VLANs, monitor, balanceamento etc.).
 - Para iRules e condições: o **código com as linhas relevantes destacadas**.
 - "Configuração (bigip.conf)": o trecho bruto do objeto.
 - Para pools, policies e iRules: lista de **quais VSs usam** aquele objeto, com link.
+
+### Proteção de cada VS
+
+| Camada | O que é verificado |
+|---|---|
+| **WAF (ASM)** | política ligada por LTM policy ou `ASM::enable`; modo bloqueio ou transparente; política inativa; regras e iRules que deixam tráfego sem WAF; perfil `websecurity` |
+| **Firewall (AFM)** | políticas dos contextos global, route domain e virtual server; aplicada ou staged; regra que libera tudo; falta de regra final de bloqueio; bloqueios sem log |
+| **Reputação de IP, DoS e bots** | política IP Intelligence e perfis associados ao VS |
+| **TLS** | HTTP em claro, HTTPS sem inspeção e tráfego sem TLS até os servidores |
+| **Log de segurança** | security log profile no VS |
+
+A gravidade considera a exposição: a mesma falha pesa mais em um VS com NAT ou IP público. A análise usa **somente a configuração**: não avalia assinaturas, exceções dentro da política ASM nem tráfego real. O que não pôde ser verificado (por exemplo, sem `bigip_base.conf`) é informado na tela.
 
 ### Legenda
 
@@ -231,6 +244,7 @@ A tela tem três colunas:
 | Amarelo (losango) | Condição (regra da policy ou `if`/`switch` da iRule) |
 | Verde (barril) | Pool |
 | Verde claro | Membro do pool |
+| Ciano (hexágono) | Política AFM (linha tracejada = staged) |
 | Vermelho (pentágono) | Política WAF (ASM/AWAF) |
 | Rosa | Redirect / HTTP::respond |
 | Vermelho escuro (octógono) | Reject / drop |
@@ -315,7 +329,7 @@ A última seleção de pool vence. No fluxograma, as arestas do VS são numerada
 - `else` aparece como "else"; a negação do `if` anterior não é expandida.
 - Destinos dinâmicos (`pool $var`, `pool [class ...]`) aparecem como "dinâmico", exceto quando ligados via data-group (seção 8).
 - iRules de sistema (`_sys_*`, ex.: `_sys_https_redirect`) não estão no `bigip.conf`; aparecem marcadas como "(sistema)", sem análise do conteúdo.
-- Apenas o módulo **LTM** é interpretado. GTM/DNS, APM e políticas ASM aparecem só como referência (ex.: nome da política WAF ativada por uma LTM policy).
+- São interpretados o **LTM** e o **AFM**. Do ASM, lê-se a associação ao VS, o estado e o modo de bloqueio, não o conteúdo da política. GTM/DNS e APM não são interpretados.
 - No Palo Alto, objetos de endereço do tipo FQDN e grupos de serviço não são expandidos; no ASA, `object-group` não é expandido.
 
 ---
@@ -380,6 +394,7 @@ O HTML gerado embute a configuração do cliente (incluindo o código das iRules
 f5flow/
 ├── f5flow.py          # o script (arquivo único)
 ├── README.md          # este manual
+├── tests/             # python -m unittest discover tests
 ├── .gitignore
 └── exemplos/          # dados fictícios para teste
     ├── bigip.conf

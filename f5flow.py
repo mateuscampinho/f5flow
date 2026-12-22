@@ -25,8 +25,8 @@ VS com IP publico, sem firewall na frente (so DNS):
     python f5flow.py cliente.qkview --zone zona.txt --origin cliente.com.br -o fluxo.html
 
 Entradas do F5 (podem ser combinadas, varios arquivos):
-    - qkview (.qkview / .tar.gz)  -> extrai config/bigip.conf e config/partitions/*/bigip.conf
-    - diretorio                   -> procura todos os bigip.conf recursivamente
+    - qkview (.qkview / .tar.gz)  -> extrai bigip.conf e bigip_base.conf de config/ e config/partitions/*/
+    - diretorio                   -> procura todos os bigip.conf e bigip_base.conf recursivamente
     - arquivo .conf               -> lido diretamente
 
 NAT de entrada (--nat, repetivel; o tipo e detectado pelo conteudo ou informado
@@ -61,6 +61,8 @@ Limitacoes conhecidas:
     - A analise de iRules e heuristica (TCL nao e executado). Condicoes de
       if/elseif/switch sao reconstruidas a partir da estrutura de chaves; o
       painel de detalhes mostra o codigo com as linhas relevantes destacadas.
+    - Os pontos desprotegidos vem so da configuracao: trafego real, assinaturas do
+      WAF e excecoes dentro da politica ASM nao sao avaliados.
     - "else" aparece como "else" (a negacao do if anterior nao e expandida).
     - Destinos dinamicos (pool $var, pool [class ...]) aparecem como "dinamico";
       quando o iRule usa um data-group cujos valores sao pools, eles sao ligados.
@@ -84,7 +86,7 @@ from pathlib import Path
 
 TCL_HEADERS = ("ltm rule", "gtm rule", "rule ")
 TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|[{}]|\n|[^\s{}"]+')
-CONF_RE = re.compile(r'(?:^|/)config/(?:partitions/[^/]+/)?bigip\.conf$')
+CONF_RE = re.compile(r'(?:^|/)config/(?:partitions/[^/]+/)?bigip(?:_base)?\.conf$')
 
 
 def _match_brace(text, start, tcl):
@@ -247,6 +249,12 @@ def full(name, part="Common"):
     return "/%s/%s" % (part, name)
 
 
+def ref(name, part="Common"):
+    """Referencia opcional a outro objeto: nome completo ou None."""
+    f = full(name, part)
+    return f if f and f != "none" else None
+
+
 def part_of(name):
     return name.split("/")[1] if name.startswith("/") and name.count("/") >= 2 else "Common"
 
@@ -364,6 +372,11 @@ class F5Config:
         self.virtuals, self.pools, self.nodes = {}, {}, {}
         self.policies, self.irules, self.datagroups = {}, {}, {}
         self.profiles, self.monitors, self.persist, self.snatpools = {}, {}, {}, {}
+        # seguranca: AFM, ASM e perfis de protecao
+        self.fw_policies, self.fw_rulelists, self.fw_lists = {}, {}, {}
+        self.asm_policies, self.sec_profiles = {}, {}
+        self.fw_global = {"enforced": None, "staged": None, "ipi": None}
+        self.route_domains, self.partition_rd, self.provision = {}, {}, {}
         self.sources = []
 
     # -- carga -------------------------------------------------------------
@@ -371,9 +384,17 @@ class F5Config:
         self.sources.append(label)
         for header, body in split_objects(text):
             toks = header_tokens(header)
-            if len(toks) < 3 or toks[0] != "ltm":
+            if len(toks) < 3:
                 continue
             raw = "%s {%s}" % (header, body)
+            if toks[0] in ("security", "asm", "net", "sys", "auth"):
+                try:
+                    self._security(toks, body, raw)
+                except Exception as exc:
+                    print("aviso: falha ao interpretar '%s': %s" % (header, exc), file=sys.stderr)
+                continue
+            if toks[0] != "ltm":
+                continue
             kind = toks[1]
             try:
                 if kind == "rule":
@@ -412,6 +433,85 @@ class F5Config:
             except Exception as exc:  # nunca derruba a analise por um objeto
                 print("aviso: falha ao interpretar '%s': %s" % (header, exc), file=sys.stderr)
 
+    def _security(self, toks, body, raw):
+        """Objetos fora do LTM que definem a protecao dos virtual servers."""
+        t2, t3 = tuple(toks[:2]), tuple(toks[:3])
+        name = full(toks[-1])
+        part = part_of(name)
+        if t3 == ("security", "firewall", "global-rules"):
+            items = parse_body(body)
+            for key, attr in (("enforced", "enforced-policy"), ("staged", "staged-policy")):
+                self.fw_global[key] = ref(kv1(items, attr)) or self.fw_global[key]
+        elif t3 == ("security", "ip-intelligence", "global-policy"):
+            self.fw_global["ipi"] = ref(kv1(parse_body(body), "ip-intelligence-policy"))
+        elif t3 in (("security", "firewall", "policy"), ("security", "firewall", "rule-list")) and len(toks) == 4:
+            items = parse_body(body)
+            table = self.fw_policies if toks[2] == "policy" else self.fw_rulelists
+            table[name] = {"name": name, "raw": raw, "description": kv1(items, "description", ""),
+                           "rules": [self._fw_rule(w[0], ch, part) for w, ch in sub(items, "rules") or [] if w and ch is not None]}
+        elif toks[-2] in ("address-list", "port-list") and (toks[0] == "net" or toks[1] in ("firewall", "shared-objects")):
+            self.fw_lists[(toks[-2], name)] = [
+                (words[0], [full(v, part) for v in listed(ch)] if words[0] in ("address-lists", "port-lists") else listed(ch))
+                for words, ch in parse_body(body) if words and ch]
+        elif t3 == ("security", "dos", "profile") and len(toks) == 4:
+            self.sec_profiles[name] = "dos"
+        elif t2 == ("security", "bot-defense") and toks[2] in ("profile", "asm-profile") and len(toks) == 4:
+            self.sec_profiles[name] = "bot"
+        elif t2 == ("asm", "policy"):
+            items = parse_body(body)
+            words = [w[0] for w, ch in items if len(w) == 1 and ch is None]
+            self.asm_policies[name] = {"raw": raw, "mode": kv1(items, "blocking-mode", ""), "inactive": "inactive" in words}
+        elif t2 == ("net", "route-domain"):
+            items = parse_body(body)
+            self.route_domains[kv1(items, "id") or base(name)] = {
+                "enforced": ref(kv1(items, "fw-enforced-policy"), part), "staged": ref(kv1(items, "fw-staged-policy"), part),
+                "ipi": ref(kv1(items, "ip-intelligence-policy"), part)}
+        elif t2 == ("sys", "provision"):
+            self.provision[toks[2]] = kv1(parse_body(body), "level", "none")
+        elif t2 == ("auth", "partition"):
+            self.partition_rd[toks[2]] = kv1(parse_body(body), "default-route-domain", "0")
+
+    @staticmethod
+    def _fw_rule(name, items, part):
+        def side(key):
+            return [(w[0], [full(v, part) for v in listed(ch)] if w[0] in ("address-lists", "port-lists") else listed(ch))
+                    for w, ch in sub(items, key) or [] if w and ch]
+        return {"name": name, "action": kv1(items, "action", ""), "proto": kv1(items, "ip-protocol", "any"),
+                "src": side("source"), "dst": side("destination"), "log": kv1(items, "log", "no") == "yes",
+                "status": kv1(items, "status", "enabled"), "schedule": ref(kv1(items, "schedule"), part),
+                "list": ref(kv1(items, "rule-list"), part), "description": kv1(items, "description", ""),
+                "irule": ref(kv1(items, "irule"), part)}
+
+    def fw_rules(self, policy):
+        """Regras de uma politica AFM, na ordem, com as rule-lists expandidas."""
+        out = []
+        for r in policy["rules"]:
+            if not r["list"]:
+                out.append(r)
+                continue
+            rl = self.fw_rulelists.get(r["list"])
+            if not rl:
+                out.append(dict(r, action="", missing=True))
+                continue
+            for x in rl["rules"]:
+                x = dict(x, name="%s > %s" % (r["name"], x["name"]))
+                if r["status"] == "disabled":
+                    x["status"] = "disabled"
+                x["schedule"] = x["schedule"] or r["schedule"]
+                out.append(x)
+        return out
+
+    def fw_expand(self, key, values, seen=()):
+        """Conteudo de address-lists/port-lists, inclusive aninhadas."""
+        out = []
+        for v in values:
+            k = (key[:-1], v)
+            if k in seen:
+                continue
+            for sk, sv in self.fw_lists.get(k, []):
+                out += self.fw_expand(sk, sv, seen + (k,)) if sk == key else ["%s%s" % ("geo " if sk == "geo" else "", x) for x in sv]
+        return out
+
     def _virtual(self, name, items, raw):
         part = part_of(name)
         ip, port = split_addr_port(kv1(items, "destination", ""))
@@ -443,6 +543,10 @@ class F5Config:
             "vlans_mode": "enabled" if any(w == ["vlans-enabled"] for w, c in items) else (
                 "disabled" if any(w == ["vlans-disabled"] for w, c in items) else ""),
             "source": kv1(items, "source", ""),
+            "fw_enforced": ref(kv1(items, "fw-enforced-policy"), part),
+            "fw_staged": ref(kv1(items, "fw-staged-policy"), part),
+            "ipi": ref(kv1(items, "ip-intelligence-policy"), part),
+            "log_profiles": [full(p, part) for p in listed(sub(items, "security-log-profiles"))],
         }
 
     def _pool(self, name, items, raw):
@@ -518,6 +622,7 @@ RE_VIRTUAL = re.compile(r"(?<![\w:$.\-\[])virtual\s+(\S+)")
 RE_REDIRECT = re.compile(r"HTTP::redirect\s+(.+)$")
 RE_RESPOND = re.compile(r"HTTP::respond\s+(\d{3})(.*)$")
 RE_REJECT = re.compile(r"(?:^|[{;]\s*)(reject|drop|discard)\s*(?:$|[;}])")
+RE_ASM = re.compile(r"ASM::(enable|disable)\b(?:[ \t]+([^\s;}\]]+))?")
 RE_EVENT = re.compile(r"^\s*when\s+(\w+)", re.M)
 RE_LOCATION = re.compile(r'Location\s+"?([^"\s}]+)', re.I)
 
@@ -603,6 +708,11 @@ def analyze_irule(code):
             m = RE_REJECT.search(s)
             if m:
                 found.append(("reject", m.group(1), ""))
+            for m in RE_ASM.finditer(s):
+                if m.group(1) == "enable":
+                    found.append(("waf", _clean_target(m.group(2) or ""), ""))
+                else:
+                    found.append(("waf-off", "", ""))
             for kind, target, member in found:
                 c = inline or cond
                 findings.append({
@@ -1028,11 +1138,26 @@ def node_size(label, typ):
     h = len(lines) * 14 + 20
     if typ == "cond":
         w, h = w * 1.45, h * 1.9
-    elif typ in ("fw", "waf", "reject", "redirect"):
+    elif typ in ("fw", "afm", "waf", "reject", "redirect"):
         w += 24
     elif typ == "pool":
         h += 6
     return round(max(w, 60)), round(h)
+
+
+def asm_mode(ap):
+    if ap.get("inactive"):
+        return "inativa"
+    return {"enabled": "bloqueio", "disabled": "transparente"}.get(ap.get("mode"), "modo nao informado")
+
+
+def fw_catch_all(rules):
+    """Primeira regra AFM ativa que casa com qualquer trafego (None se nao houver)."""
+    for r in rules:
+        if (r["status"] == "enabled" and not r["schedule"] and r["action"] and r["proto"] in ("any", "")
+                and not any(v for _k, v in r["src"] + r["dst"])):
+            return r
+    return None
 
 
 class Graph:
@@ -1155,9 +1280,14 @@ class Builder:
         if kind == "reject":
             return g.node("rej:%s:%d" % (src, idx), "reject", target, fields=[["Acao", target]]), target
         if kind == "waf":
-            wname = full(target, part)
-            return g.node("waf:" + wname, "waf", "WAF (ASM)\n%s" % short(wname),
-                          fields=[["Politica ASM/AWAF", wname]]), "WAF " + wname
+            if not target or dynamic:
+                return g.node("waf:%s:%d" % (src, idx), "waf", "WAF (ASM)\n%s" % (target or "politica do VS"),
+                              fields=[["Politica ASM/AWAF", target or "a politica ja associada ao VS"]]), "WAF"
+            wname = resolve(self.cfg.asm_policies, target, part)
+            ap = self.cfg.asm_policies.get(wname, {})
+            mode = asm_mode(ap)
+            return g.node("waf:" + wname, "waf", "WAF (ASM)\n%s%s" % (short(wname), "\n(%s)" % mode if ap else ""),
+                          fields=[["Politica ASM/AWAF", wname], ["Modo", mode]], raw=ap.get("raw", "")), "WAF " + wname
         if kind == "waf-off":
             return g.node("wafoff:%s:%d" % (src, idx), "reject", "WAF desabilitado",
                           fields=[["Acao", "asm disable"]]), "WAF desabilitado"
@@ -1251,7 +1381,8 @@ class Builder:
                 if f["line"] not in lines:
                     lines.append(f["line"])
             tid, desc = self.target(f["kind"], f["target"], part, "%s#%d" % (rname, idx), idx, f["member"])
-            lab = "%s \u00b7 L%d" % (f["kind"], f["line"]) if f["cond"] else "%s \u00b7 %s \u00b7 L%d" % (f["event"], f["kind"], f["line"])
+            kind_lab = {"waf": "asm enable", "waf-off": "asm disable"}.get(f["kind"], f["kind"])
+            lab = "%s \u00b7 L%d" % (kind_lab, f["line"]) if f["cond"] else "%s \u00b7 %s \u00b7 L%d" % (f["event"], kind_lab, f["line"])
             g.edge(src, tid, lab, "virtual" if f["kind"] == "virtual" else "")
             if g.nodes[tid]["type"] in ("redirect", "reject", "dynamic", "node"):
                 g.nodes[tid]["info"].setdefault("code", ir["code"])
@@ -1311,7 +1442,254 @@ class Builder:
             if v["disabled"]:
                 self.alerts.append("VS desabilitado: %s" % vname)
             g.nodes[vid]["info"] = {"fields": self.vs_fields(vname, v, up), "raw": v["raw"]}
+        self.protect()
         return self
+
+    # -- protecao ------------------------------------------------------------
+    def fw_side(self, side):
+        """Origem/destino de uma regra AFM em texto; '' = qualquer."""
+        names = {"addresses": "", "ports": "porta ", "vlans": "VLAN ", "geo": "geo ", "fqdns": "", "zones": "zona "}
+        parts = []
+        for key, values in side:
+            if not values:
+                continue
+            if key in ("address-lists", "port-lists"):
+                for v in values:
+                    inner = self.cfg.fw_expand(key, [v])
+                    txt = ", ".join(inner[:8]) + (" +%d" % (len(inner) - 8) if len(inner) > 8 else "")
+                    parts.append("%s%s [%s]" % ("portas " if key == "port-lists" else "lista ", short(v), txt or "conteudo nao encontrado"))
+            else:
+                parts.append(names.get(key, key + " ") + ", ".join(short(v) if key == "vlans" else v for v in values))
+        return "; ".join(parts)
+
+    def afm_node(self, pname):
+        """No da politica AFM; os detalhes trazem as regras em ordem."""
+        nid = "afm:" + pname
+        if nid in self.g.nodes:
+            return nid
+        pol = self.cfg.fw_policies.get(pname)
+        if not pol:
+            self.alerts.append("Politica AFM referenciada mas nao encontrada: %s" % pname)
+            return self.g.node(nid, "missing", "AFM %s\n(nao encontrada)" % short(pname), fields=[["Referencia", pname]])
+        rows, count = [], {}
+        for r in self.cfg.fw_rules(pol):
+            if r.get("missing"):
+                self.alerts.append("Rule-list AFM nao encontrada: %s (politica %s)" % (r["list"], pname))
+            act = r["action"] or "?"
+            if r["status"] != "disabled":
+                count[act] = count.get(act, 0) + 1
+            rows.append({"name": r["name"], "action": act, "proto": r["proto"], "src": self.fw_side(r["src"]),
+                         "dst": self.fw_side(r["dst"]), "log": r["log"], "off": r["status"] == "disabled",
+                         "note": "; ".join(x for x in (
+                             "rule-list %s nao encontrada" % short(r["list"]) if r.get("missing") else "",
+                             "agenda " + short(r["schedule"]) if r["schedule"] else "",
+                             "iRule " + short(r["irule"]) if r["irule"] else "", r["description"]) if x)})
+        summary = ", ".join("%d %s" % (n, a) for a, n in count.items()) or "sem regras ativas"
+        end = fw_catch_all(self.cfg.fw_rules(pol))
+        return self.g.node(nid, "afm", "AFM %s\n%s" % (short(pname), summary),
+                           fields=[["Politica AFM", pname], ["Regras ativas", summary],
+                                   ["Se nenhuma regra casar", "nao ocorre: a regra '%s' (%s) pega todo o resto" % (end["name"], end["action"])
+                                    if end else "segue para o proximo contexto e, no fim, para a acao padrao do BIG-IP "
+                                                "(aceita no modo ADC, que e o padrao; bloqueia no modo firewall)"],
+                                   ["Descricao", pol["description"] or "-"]], rules=rows, raw=pol["raw"])
+
+    def waf_of(self, vname, v):
+        """(coberturas, excecoes) do WAF: [(politica|'', condicao|'')], [texto]."""
+        cover, holes, part = [], [], part_of(vname)
+        for pname in v["policies"]:
+            pol = self.cfg.policies.get(pname)
+            if not pol:
+                continue
+            skipped = []
+            for rule in pol["rules"]:
+                acts = [policy_action(a) for a in rule["actions"]]
+                cond = " E ".join(rule["conditions"])
+                on = [t for k, t in acts if k == "waf"]
+                cover += [(resolve(self.cfg.asm_policies, t, part), cond) for t in on]
+                if any(k == "waf-off" for k, _ in acts):
+                    holes.append("a regra '%s' da policy %s desliga o WAF (%s)" % (rule["name"], short(pname), cond or "sempre"))
+                elif on:
+                    if pol["strategy"] != "all-match":
+                        holes += skipped
+                    skipped = []
+                elif cond and not any(k in ("redirect", "reject") for k, _ in acts):
+                    skipped.append("a regra '%s' da policy %s vem antes e nao liga o WAF (%s)" % (rule["name"], short(pname), cond))
+        for rname in v["rules"]:
+            for f in self.cfg.irules.get(rname, {}).get("findings", []):
+                where = "a iRule %s, linha %d," % (short(rname), f["line"])
+                if f["kind"] == "waf":
+                    dyn = f["target"][:1] in ("$", "[")
+                    cover.append((resolve(self.cfg.asm_policies, f["target"], part) if f["target"] and not dyn else "", f["cond"]))
+                elif f["kind"] == "waf-off":
+                    holes.append("%s desliga o WAF (%s)" % (where, f["cond"] or "sempre"))
+        return cover, holes
+
+    def protect(self):
+        """Camadas de protecao e pontos desprotegidos de cada virtual server."""
+        cfg, g = self.cfg, self.g
+        wafs = {n: self.waf_of(n, v) for n, v in cfg.virtuals.items()}
+        rows = {}
+        for f in self.flows:
+            rows.setdefault(f["virtual_server"], []).append(f)
+        senders = {}
+        for n, fs in rows.items():
+            for f in fs:
+                if f["acao"] == "virtual":
+                    senders.setdefault(f["destino"][len("virtual "):], set()).add(n)
+        for vname, v in sorted(cfg.virtuals.items()):
+            vid, flows = "vs:" + vname, rows.get(vname, [])
+            exposure = self.vs_up.get(vname, {}).get("exposure", "")
+            direct = exposure == "IP publico direto"
+            high = "alta" if direct or exposure.startswith("via NAT") else "media"
+            layers, gaps = [], []
+
+            types = {(cfg.profiles[p]["type"] if p in cfg.profiles else cfg.sec_profiles.get(p)
+                      or BUILTIN_PROFILES.get(base(p), base(p))) for p, _c in v["profiles"]}
+            is_http = bool(types & {"http", "http2"})
+            tls_in = "client-ssl" in types
+            to_https = any(base(r) == "_sys_https_redirect" for r in v["rules"]) or any(
+                f["acao"] == "redirect" and "https://" in f["destino"] and f["evento"] in ("", "HTTP_REQUEST")
+                and (f["condicao"] == "-" or "sem condicao" in f["condicao"]) for f in flows)
+            only_redirect = to_https and not any(
+                f["acao"] in ("pool", "node", "virtual") and f["mecanismo"] != "default pool" for f in flows)
+
+            # WAF
+            cover, holes = wafs[vname]
+            names = sorted(set(short(p) for p, _c in cover if p))
+            chained = sorted(set(short(f["destino"][len("virtual "):]) for f in flows if f["acao"] == "virtual"
+                                 and wafs.get(f["destino"][len("virtual "):], ([], []))[0]))
+            fronts = sorted(short(s) for s in senders.get(vname, ()) if wafs[s][0])
+            if cover:
+                always = any(not c for _p, c in cover)
+                txt = ", ".join(names) or "ligado por iRule"
+                st = "ok"
+                for p in sorted(set(p for p, _c in cover if p)):
+                    ap = cfg.asm_policies.get(p)
+                    if ap and ap["inactive"]:
+                        st = "parcial"
+                        gaps.append([high, "A politica WAF %s esta inativa." % short(p)])
+                    elif ap and ap["mode"] == "disabled":
+                        st = "parcial"
+                        gaps.append([high, "O WAF %s esta em modo transparente: registra os ataques, mas nao bloqueia." % short(p)])
+                    elif not ap or not ap["mode"]:
+                        txt += " (modo de bloqueio de %s nao consta na configuracao lida)" % short(p)
+                if not always:
+                    st = "parcial"
+                    gaps.append([high, "O WAF so atua quando: %s. O restante passa sem WAF." % " OU ".join(c for _p, c in cover)])
+                if holes:
+                    st = "parcial"
+                    gaps += [[high, "Parte do trafego passa sem WAF: %s." % h] for h in holes]
+                if "web-security (ASM)" not in types and "web-security" not in types:
+                    st = "parcial"
+                    gaps.append(["media", "Ha politica WAF, mas o perfil websecurity nao esta no VS; confira se o WAF esta realmente ativo."])
+                layers.append(["WAF (ASM)", st, txt])
+            elif only_redirect:
+                layers.append(["WAF (ASM)", "na", "nao se aplica: o VS so redireciona para HTTPS"])
+            elif not is_http:
+                layers.append(["WAF (ASM)", "na", "nao se aplica: sem perfil HTTP, o F5 nao inspeciona a aplicacao"])
+                if v["port"] == "443":
+                    gaps.append([high, "HTTPS sem inspecao: sem perfil HTTP, o WAF nao pode atuar neste VS."])
+            elif chained:
+                layers.append(["WAF (ASM)", "parcial", "aplicado no VS de destino: " + ", ".join(chained)])
+            else:
+                note = " Ele recebe trafego de %s, que tem WAF, mas o acesso direto fica sem." % ", ".join(fronts) if fronts else ""
+                layers.append(["WAF (ASM)", "falta", "modulo ASM nao provisionado" if cfg.provision.get("asm") == "none" else "nenhuma politica"])
+                gaps.append([high, "Sem WAF: ataques a aplicacao web (SQL injection, XSS etc.) nao sao filtrados." + note])
+
+            # AFM: global -> route domain -> virtual server
+            rd = v["ip"].split("%")[1] if "%" in v["ip"] else cfg.partition_rd.get(part_of(vname), "0")
+            rdc = cfg.route_domains.get(rd, {})
+            ctxs = [("global", cfg.fw_global), ("route domain " + rd, rdc),
+                    ("virtual server", {"enforced": v["fw_enforced"], "staged": v["fw_staged"], "ipi": v["ipi"]})]
+            afm = []
+            for ctx, c in ctxs:
+                for key, state in (("enforced", "aplicada"), ("staged", "staged, so registra")):
+                    if c.get(key):
+                        pname = resolve(cfg.fw_policies, c[key], part_of(vname))
+                        nid = self.afm_node(pname)
+                        g.edge(vid, nid, "AFM %s%s" % ({"virtual server": "do VS"}.get(ctx, ctx), "" if key == "enforced" else " (staged)"), "afm" if key == "enforced" else "staged")
+                        afm.append({"id": nid, "ctx": ctx, "state": state, "enforced": key == "enforced", "policy": pname})
+            active = [a for a in afm if a["enforced"] and a["policy"] in cfg.fw_policies]
+            unseen = "" if cfg.route_domains else " (contextos global e route domain nao verificados: bigip_base.conf nao foi lido)"
+            if not active:
+                broken = [a for a in afm if a["enforced"]]
+                if broken:
+                    why = "a politica %s nao esta na configuracao lida" % ", ".join(short(a["policy"]) for a in broken)
+                elif afm:
+                    why = "politica so em staged"
+                elif cfg.provision.get("afm") == "none":
+                    why = "modulo AFM nao provisionado"
+                else:
+                    why = "nenhuma politica"
+                layers.append(["Firewall (AFM)", "parcial" if afm else "falta", why + unseen])
+                gaps.append(["alta" if direct else "media",
+                             "Nao foi possivel conferir o AFM: %s." % why if broken
+                             else "Politica AFM em staged: registra, mas nao bloqueia nada." if afm
+                             else "Sem politica AFM: o F5 nao filtra a origem nem a porta neste VS%s." % unseen])
+            else:
+                st, closed = "ok", False
+                for a in active:
+                    rules = cfg.fw_rules(cfg.fw_policies[a["policy"]])
+                    end = fw_catch_all(rules)
+                    if not any(r["status"] != "disabled" for r in rules):
+                        st = "parcial"
+                        gaps.append(["media", "A politica AFM %s nao tem regra ativa." % short(a["policy"])])
+                    silent = [r["name"] for r in rules if r["action"] in ("drop", "reject") and not r["log"] and r["status"] != "disabled"]
+                    if silent:
+                        gaps.append(["baixa", "AFM %s bloqueia sem registrar log em: %s." % (short(a["policy"]), ", ".join(silent[:5])
+                                     + (" +%d" % (len(silent) - 5) if len(silent) > 5 else ""))])
+                    if end and end["action"] in ("drop", "reject"):
+                        closed = True
+                        break
+                    if end:
+                        st = "parcial"
+                        gaps.append(["media", "A regra '%s' da politica AFM %s libera qualquer origem, porta e protocolo." % (end["name"], short(a["policy"]))])
+                        if end["action"] == "accept-decisively":
+                            closed = True
+                            break
+                if not closed:
+                    st = "parcial"
+                    gaps.append(["media", "O AFM nao tem regra final de bloqueio: o que nao casar com nenhuma regra segue a acao padrao "
+                                          "do BIG-IP, que aceita no modo ADC (o padrao)."])
+                layers.append(["Firewall (AFM)", st, ", ".join("%s (%s)" % (short(a["policy"]), a["ctx"]) for a in active) + unseen])
+
+            # demais camadas
+            ipi = [c.get("ipi") for _x, c in ctxs if c.get("ipi")]
+            layers.append(["Reputacao de IP", "ok" if ipi else "falta", ", ".join(short(p) for p in ipi) or "nenhuma politica IP Intelligence"])
+            for kind, title in (("dos", "Protecao DoS"), ("bot", "Defesa contra bots")):
+                have = [short(p) for p, _c in v["profiles"] if cfg.sec_profiles.get(p) == kind
+                        or base(p) == {"dos": "dos", "bot": "bot-defense"}[kind]]
+                if kind == "bot" and not is_http:
+                    layers.append([title, "na", "nao se aplica: VS sem perfil HTTP"])
+                else:
+                    layers.append([title, "ok" if have else "falta", ", ".join(have) or "nenhum perfil no VS"])
+            missing = [n for n, s, _t in layers[2:] if s == "falta"]
+            if missing and not only_redirect:
+                gaps.append(["baixa", "Sem %s neste VS." % " nem ".join(m[0].lower() + m[1:] for m in missing)])
+
+            if tls_in:
+                clear = "server-ssl" not in types
+                layers.append(["Criptografia (TLS)", "parcial" if clear else "ok",
+                               "cliente ate o F5; do F5 ao servidor segue sem TLS" if clear else "cliente ate o F5 e F5 ate o servidor"])
+                if clear and any(f["acao"] in ("pool", "node") for f in flows):
+                    gaps.append(["baixa", "O trafego do F5 ate os servidores nao e recriptografado pelo F5 (sem perfil server-ssl)."])
+            elif only_redirect:
+                layers.append(["Criptografia (TLS)", "ok", "redireciona para HTTPS"])
+            elif is_http:
+                layers.append(["Criptografia (TLS)", "falta", "HTTP sem criptografia"])
+                gaps.append([high, "HTTP em claro: sem perfil client-ssl e sem redirecionamento geral para HTTPS."])
+            else:
+                layers.append(["Criptografia (TLS)", "na", "o F5 nao termina TLS neste VS"])
+            if v["port"] == "0":
+                gaps.append([high, "O VS aceita qualquer porta."])
+            if afm or cover:
+                layers.append(["Log de seguranca", "ok" if v["log_profiles"] else "falta",
+                               ", ".join(short(p) for p in v["log_profiles"]) or "nenhum security log profile no VS"])
+                if not v["log_profiles"]:
+                    gaps.append(["baixa", "Sem security log profile: os eventos de WAF/AFM deste VS podem nao ser registrados."])
+
+            gaps.sort(key=lambda x: ("alta", "media", "baixa").index(x[0]))
+            g.nodes[vid]["info"]["protection"] = {"layers": layers, "gaps": gaps, "afm": afm}
 
     def vs_fields(self, vname, v, up):
         cfg = self.cfg
@@ -1470,6 +1848,7 @@ body{margin:0;font:13px/1.4 system-ui,"Segoe UI",Roboto,sans-serif;color:#1f2328
 h1{font-size:15px;margin:0 0 4px}
 .meta{color:#666;font-size:12px}
 #search{width:100%;padding:6px 8px;margin-top:8px;border:1px solid #ccc;border-radius:6px;font:inherit}
+#search:focus{outline:none;border-color:#1a73e8}
 .opts{display:flex;flex-wrap:wrap;gap:6px 12px;margin-top:8px;font-size:12px;align-items:center}
 #list{overflow:auto;flex:1;padding:4px 0;min-height:0}
 .vs{padding:6px 12px;cursor:pointer;border-left:3px solid transparent}
@@ -1477,6 +1856,15 @@ h1{font-size:15px;margin:0 0 4px}
 .vs.active{background:#e8f0fe;border-left-color:#1a73e8}
 .vs .n{font-weight:600;word-break:break-all}
 .vs .d{color:#666;font-size:11.5px;word-break:break-all}
+.tag{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:8px;margin:2px 4px 0 0;background:#eceff1;color:#455a64}
+.tag.ok{background:#e5f6e6;color:#1b5e20}
+.tag.parcial,.tag.media{background:#fff3cd;color:#7a5200}
+.tag.falta,.tag.alta{background:#fde7e7;color:#a01818}
+#det h3{font-size:12.5px;margin:14px 0 4px}
+#det ul.gaps{margin:0;padding:0;list-style:none}
+#det ul.gaps li{padding:5px 0;border-bottom:1px solid #eee}
+#det table.rules td:first-child{white-space:normal;width:auto;color:inherit}
+#det tr.off{opacity:.5;text-decoration:line-through}
 .vs.off .n{color:#999;text-decoration:line-through}
 #alerts{border-top:1px solid #eee;max-height:32%;overflow:auto;padding:8px 12px;font-size:12px}
 #alerts ul{margin:0;padding-left:16px}
@@ -1555,6 +1943,7 @@ a{color:#1a73e8}
     pool: ['Pool', '#e5f6e6', '#2e7d32', 'barrel'],
     member: ['Membro', '#f4fbf4', '#66bb6a', 'round-rectangle'],
     node: ['Node direto', '#eef7ee', '#43a047', 'ellipse'],
+    afm: ['Politica AFM', '#e0f7fa', '#00838f', 'round-hexagon'],
     waf: ['Politica WAF', '#fde7e7', '#c62828', 'round-pentagon'],
     redirect: ['Redirect / resposta', '#fdecef', '#d81b60', 'round-tag'],
     reject: ['Reject / drop', '#fbe9e7', '#b71c1c', 'round-octagon'],
@@ -1578,10 +1967,11 @@ a{color:#1a73e8}
     {selector: 'edge[kind = "default"]', style: {'line-style': 'dashed', 'line-color': '#2e7d32', 'target-arrow-color': '#2e7d32'}},
     {selector: 'edge[kind = "virtual"]', style: {'line-color': '#8e24aa', 'target-arrow-color': '#8e24aa'}},
     {selector: 'edge[kind = "up"]', style: {'line-color': '#ef6c00', 'target-arrow-color': '#ef6c00'}},
-    {selector: 'node:selected', style: {'border-color': '#ff6d00', 'border-width': 3.5}},
+    {selector: 'edge[kind = "afm"], edge[kind = "staged"]', style: {'line-color': '#00838f', 'target-arrow-color': '#00838f'}},
+    {selector: 'edge[kind = "staged"]', style: {'line-style': 'dashed'}},
     {selector: '.faded', style: {'opacity': 0.18}}
   ];
-  const cy = cytoscape({container: $('#cy'), style: style, wheelSensitivity: 0.25, minZoom: 0.03, maxZoom: 3});
+  const cy = cytoscape({container: $('#cy'), style: style, autounselectify: true, wheelSensitivity: 0.25, minZoom: 0.03, maxZoom: 3});
   let current = null;
   const isUp = t => t === 'fw' || t === 'fqdn' || t === 'internet';
   const opts = () => ({members: $('#optMembers').checked, up: $('#optUp').checked, dir: $('#optDir').value});
@@ -1597,7 +1987,9 @@ a{color:#1a73e8}
     while (q.length) {
       const id = q.shift();
       if (N.get(id).type === 'vs' && !startSet.has(id)) continue;
-      for (const e of OUT.get(id) || []) {
+      // AFM primeiro: e avaliado antes das policies e fica no topo do desenho
+      const outs = (OUT.get(id) || []).slice().sort((a, b) => (N.get(b.target).type === 'afm') - (N.get(a.target).type === 'afm'));
+      for (const e of outs) {
         if (!allowed(e.target)) continue;
         edges.set(e.id, e);
         if (!keep.has(e.target)) { keep.add(e.target); q.push(e.target); }
@@ -1656,14 +2048,43 @@ a{color:#1a73e8}
     return Array.from(out);
   }
 
+  const ST = {ok: 'ok', parcial: 'parcial', falta: 'ausente', na: 'n/a'};
+  const tag = (cls, txt) => '<span class="tag ' + cls + '">' + esc(txt) + '</span>';
+
+  function rulesHtml(rules) {
+    if (!rules.length) return '<p class="meta">Politica sem regras.</p>';
+    const ACT = {accept: ['ok', 'libera'], 'accept-decisively': ['ok', 'libera e encerra'], drop: ['falta', 'descarta'], reject: ['falta', 'rejeita']};
+    return '<table class="rules">' + rules.map((r, i) => {
+      const a = ACT[r.action] || ['', r.action];
+      return '<tr' + (r.off ? ' class="off"' : '') + '><td>' + (i + 1) + '. <b>' + esc(r.name) + '</b> ' + tag(a[0], a[1]) + (r.off ? ' (desabilitada)' : '') +
+        '<br>' + esc(r.proto === 'any' ? 'qualquer protocolo' : r.proto) + ' \u00b7 de ' + esc(r.src || 'qualquer origem') + ' \u2192 ' + esc(r.dst || 'qualquer destino') +
+        ' \u00b7 ' + (r.log ? 'com log' : 'sem log') + (r.note ? '<br><span class="meta">' + esc(r.note) + '</span>' : '') + '</td></tr>';
+    }).join('') + '</table>';
+  }
+
+  function protectionHtml(p) {
+    let h = '<h3>Pontos desprotegidos (' + p.gaps.length + ')</h3>';
+    h += p.gaps.length ? '<ul class="gaps">' + p.gaps.map(g => '<li>' + tag(g[0], g[0]) + esc(g[1]) + '</li>').join('') + '</ul>'
+      : '<p class="meta">Nenhum ponto encontrado nas verificacoes feitas.</p>';
+    h += '<h3>Camadas de protecao</h3><table>' + p.layers.map(l => '<tr><td>' + esc(l[0]) + '</td><td>' + tag(l[1], ST[l[1]]) + esc(l[2]) + '</td></tr>').join('') + '</table>';
+    p.afm.forEach(a => {
+      const n = N.get(a.id);
+      h += '<details open><summary>Regras do AFM: ' + esc(n.label.split('\n')[0].replace(/^AFM /, '')) + ' \u00b7 ' + esc(a.ctx) + ' \u00b7 ' + esc(a.state) + '</summary>' +
+        (n.info.rules ? rulesHtml(n.info.rules) : '<p class="meta">Politica nao encontrada na configuracao lida.</p>') + '</details>';
+    });
+    return h + '<h3>Configuracao do VS</h3>';
+  }
+
   function showDetails(id) {
     const n = N.get(id);
     if (!n) return;
     const info = n.info || {};
     let h = '<h2>' + esc(n.label.replace(/\n/g, ' \u00b7 ')) + '</h2><div class="meta">' + esc((TYPES[n.type] || [n.type])[0]) + '</div>';
+    if (info.protection) h += protectionHtml(info.protection);
     if (info.fields && info.fields.length) {
       h += '<table>' + info.fields.map(f => '<tr><td>' + esc(f[0]) + '</td><td>' + esc(f[1]).replace(/\n/g, '<br>') + '</td></tr>').join('') + '</table>';
     }
+    if (info.rules) h += '<h3>Regras, na ordem de avaliacao</h3>' + rulesHtml(info.rules);
     if (n.type === 'vs' && id !== current) h += '<p><button data-open="' + esc(id) + '">Abrir fluxo deste VS</button></p>';
     if (n.type !== 'vs') {
       const users = ancestorsVs(id);
@@ -1676,6 +2097,7 @@ a{color:#1a73e8}
     }
     if (info.raw) h += '<details' + (info.code ? '' : ' open') + '><summary>Configuracao (bigip.conf)</summary><pre class="raw">' + esc(info.raw) + '</pre></details>';
     $('#det').innerHTML = h;
+    $('#det').scrollTop = 0;
     const first = $('#det .hl');
     if (first) first.scrollIntoView({block: 'center'});
   }
@@ -1686,7 +2108,8 @@ a{color:#1a73e8}
     $('#list').innerHTML = items.map(v =>
       '<div class="vs' + (v.id === current ? ' active' : '') + (v.disabled ? ' off' : '') + '" data-id="' + esc(v.id) + '">' +
       '<div class="n">' + esc(v.name) + '</div><div class="d">' + esc(v.dest) + (v.exposure ? ' \u00b7 ' + esc(v.exposure) : '') +
-      (v.fqdns.length ? ' \u00b7 ' + esc(v.fqdns.join(', ')) : '') + '</div></div>').join('') ||
+      (v.fqdns.length ? ' \u00b7 ' + esc(v.fqdns.join(', ')) : '') + '</div>' +
+      v.layers.map(l => tag(l[1], (l[0].indexOf('WAF') === 0 ? 'WAF ' : 'AFM ') + ST[l[1]])).join('') + '</div>').join('') ||
       '<p class="meta" style="padding:0 12px">Nenhum VS encontrado.</p>';
   }
 
@@ -1746,7 +2169,8 @@ def write_html(builder, path, title, libs_dir=None):
         up = builder.vs_up.get(vname, {"nat": [], "fqdn": [], "exposure": ""})
         vs_list.append({"id": "vs:" + vname, "name": short(vname), "dest": "%s:%s" % (v["ip"], v["port"] or "*"),
                         "disabled": v["disabled"], "fqdns": sorted(set(up["fqdn"])), "nat": sorted(set(up["nat"])),
-                        "exposure": up["exposure"]})
+                        "exposure": up["exposure"],
+                        "layers": g.nodes["vs:" + vname]["info"]["protection"]["layers"][:2]})
     counts = "%d VS \u00b7 %d pools \u00b7 %d iRules \u00b7 %d policies" % (
         len(cfg.virtuals), len(cfg.pools), len(cfg.irules), len(cfg.policies))
     if builder.nats:
@@ -1789,7 +2213,7 @@ def load_inputs(paths):
         if not P.exists():
             sys.exit("arquivo nao encontrado: %s" % p)
         if P.is_dir():
-            for f in sorted(P.rglob("bigip.conf")):
+            for f in sorted(list(P.rglob("bigip.conf")) + list(P.rglob("bigip_base.conf"))):
                 texts.append((str(f), f.read_text(encoding="utf-8", errors="replace")))
         elif tarfile.is_tarfile(str(P)):
             with tarfile.open(str(P)) as tf:

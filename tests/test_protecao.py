@@ -1,0 +1,144 @@
+"""Testes da leitura de AFM/WAF e dos pontos desprotegidos.
+
+Uso: python -m unittest discover tests
+"""
+import io
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import f5flow  # noqa: E402
+
+
+def build(*confs):
+    cfg = f5flow.F5Config()
+    for i, c in enumerate(confs):
+        cfg.load("conf%d" % i, c)
+    return f5flow.Builder(cfg).build()
+
+
+def protection(b, vs="/Common/vs"):
+    return b.g.nodes["vs:" + vs]["info"]["protection"]
+
+
+def layer(p, name):
+    return next(l for l in p["layers"] if l[0].startswith(name))
+
+
+def gaps(p):
+    return " | ".join(g[1] for g in p["gaps"])
+
+
+def vs(extra="", ip="10.0.0.1", profiles="/Common/http { }\n/Common/clientssl { }\n/Common/websecurity { }"):
+    return ("ltm pool /Common/p {\n members {\n /Common/a:80 {\n address 10.1.0.1\n }\n }\n}\n"
+            "ltm virtual /Common/vs {\n destination /Common/%s:443\n pool /Common/p\n"
+            " profiles {\n%s\n }\n%s\n}\n" % (ip, profiles, extra))
+
+
+def l7(rules, strategy="first-match"):
+    return "ltm policy /Common/l7 {\n rules {\n%s\n }\n strategy /Common/%s\n}\n" % (rules, strategy)
+
+
+WAF_ALL = "default {\n actions {\n 0 {\n asm\n enable\n policy /Common/w\n }\n }\n ordinal 9\n }\n"
+USE_L7 = "policies {\n /Common/l7 { }\n }"
+ASM = "asm policy /Common/w {\n active\n blocking-mode %s\n}\n"
+DROP_ALL = "resto {\n action drop\n ip-protocol any\n log yes\n }\n"
+
+
+def fw(name, rules):
+    return "security firewall policy /Common/%s {\n rules {\n%s\n }\n}\n" % (name, rules)
+
+
+class Waf(unittest.TestCase):
+    def test_sem_waf(self):
+        p = protection(build(vs()))
+        self.assertEqual(layer(p, "WAF")[1], "falta")
+        self.assertIn("Sem WAF", gaps(p))
+
+    def test_bloqueio_em_todo_o_trafego(self):
+        p = protection(build(vs(USE_L7), l7(WAF_ALL), ASM % "enabled"))
+        self.assertEqual(layer(p, "WAF")[1], "ok")
+        self.assertFalse([g for g in p["gaps"] if g[0] == "alta"])
+
+    def test_transparente(self):
+        p = protection(build(vs(USE_L7), l7(WAF_ALL), ASM % "disabled"))
+        self.assertIn("modo transparente", gaps(p))
+
+    def test_regra_anterior_sem_waf(self):
+        api = ("api {\n actions {\n 0 {\n forward\n select\n pool /Common/p\n }\n }\n"
+               " conditions {\n 0 {\n http-uri\n path\n values { /api }\n }\n }\n ordinal 1\n }\n")
+        p = protection(build(vs(USE_L7), l7(api + WAF_ALL), ASM % "enabled"))
+        self.assertIn("regra 'api'", gaps(p))
+        p = protection(build(vs(USE_L7), l7(api + WAF_ALL, "all-match"), ASM % "enabled"))
+        self.assertNotIn("regra 'api'", gaps(p))
+
+    def test_irule_desliga(self):
+        rule = 'ltm rule /Common/r {\nwhen HTTP_REQUEST {\n if { [HTTP::uri] eq "/x" } {\n  ASM::disable\n }\n}\n}\n'
+        b = build(vs(USE_L7 + "\nrules {\n /Common/r\n }"), l7(WAF_ALL), ASM % "enabled", rule)
+        self.assertIn("iRule r, linha 3, desliga o WAF", gaps(protection(b)))
+
+    def test_so_redireciona(self):
+        b = build("ltm virtual /Common/vs {\n destination /Common/10.0.0.1:80\n profiles {\n /Common/http { }\n }\n"
+                  " rules {\n /Common/_sys_https_redirect\n }\n}\n")
+        self.assertEqual(layer(protection(b), "WAF")[1], "na")
+
+
+class Afm(unittest.TestCase):
+    def test_sem_politica(self):
+        self.assertEqual(layer(protection(build(vs())), "Firewall")[1], "falta")
+
+    def test_staged_nao_protege(self):
+        p = protection(build(vs("fw-staged-policy /Common/f"), fw("f", DROP_ALL)))
+        self.assertIn("staged", gaps(p))
+        self.assertEqual(layer(p, "Firewall")[1], "parcial")
+
+    def test_bloqueio_final(self):
+        p = protection(build(vs("fw-enforced-policy /Common/f"), fw("f", DROP_ALL)))
+        self.assertEqual(layer(p, "Firewall")[1], "ok")
+
+    def test_libera_tudo(self):
+        p = protection(build(vs("fw-enforced-policy /Common/f"), fw("f", "tudo {\n action accept\n ip-protocol any\n }")))
+        self.assertIn("'tudo'", gaps(p))
+
+    def test_global_e_route_domain_da_particao(self):
+        base = ("security firewall global-rules {\n enforced-policy /Common/g\n}\n"
+                "net route-domain /Common/rd5 {\n id 5\n fw-enforced-policy /Common/f\n}\n"
+                "auth partition App {\n default-route-domain 5\n}\n")
+        b = build(vs().replace("/Common/vs ", "/App/vs "), base, fw("g", ""), fw("f", DROP_ALL))
+        p = protection(b, "/App/vs")
+        self.assertEqual([a["ctx"] for a in p["afm"]], ["global", "route domain 5"])
+        self.assertEqual(layer(p, "Firewall")[1], "parcial")  # politica global vazia
+
+    def test_rule_list_e_listas_aninhadas(self):
+        conf = ("security firewall rule-list /Common/rl {\n rules {\n a {\n action reject\n source {\n address-lists {\n"
+                " /Common/l1\n }\n }\n }\n }\n}\n"
+                "security firewall address-list /Common/l1 {\n address-lists {\n /Common/l2\n }\n}\n"
+                "net address-list /Common/l2 {\n addresses {\n 192.0.2.0/24 { }\n }\n address-lists {\n /Common/l1\n }\n}\n")
+        b = build(vs("fw-enforced-policy /Common/f"), fw("f", "x {\n rule-list /Common/rl\n }"), conf)
+        r = b.g.nodes["afm:/Common/f"]["info"]["rules"][0]
+        self.assertEqual((r["name"], r["action"]), ("x > a", "reject"))
+        self.assertIn("192.0.2.0/24", r["src"])
+
+    def test_politica_ausente(self):
+        b = build(vs("fw-enforced-policy /Common/nao_ha"))
+        self.assertIn("Politica AFM referenciada mas nao encontrada: /Common/nao_ha", b.alerts)
+        self.assertIn("Nao foi possivel conferir", gaps(protection(b)))
+
+
+class Entrada(unittest.TestCase):
+    def test_qkview_inclui_bigip_base(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d) / "x.qkview"
+            with tarfile.open(str(q), "w:gz") as tf:
+                for n in ("config/bigip.conf", "config/bigip_base.conf", "config/partitions/A/bigip.conf", "config/outro.conf"):
+                    ti = tarfile.TarInfo(n)
+                    ti.size = 1
+                    tf.addfile(ti, io.BytesIO(b"\n"))
+            self.assertEqual(len(f5flow.load_inputs([str(q)])), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
