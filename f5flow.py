@@ -50,13 +50,16 @@ DNS (opcional):
     O FQDN e ligado a regra de NAT (IP externo) ou direto ao VS (IP do VS).
 
 Outras opcoes:
-    --csv        exporta uma linha por caminho (VS x mecanismo x condicao x destino)
-    --json       exporta o grafo bruto
-    --libs DIR   embute as bibliotecas JS no HTML (abre sem internet). DIR deve
-                 conter cytoscape.min.js, dagre.min.js e cytoscape-dagre.js
+    --comparar ARQ  compara com um segundo equipamento (dois qkviews na entrada fazem o mesmo)
+    --anonimizar    troca nomes, IPs, hosts e certificados por valores ficticios consistentes
+    --sem-config    omite a configuracao bruta e o codigo das iRules
+    --csv           exporta uma linha por caminho (VS x mecanismo x condicao x destino)
+    --json          exporta o grafo bruto
+    --libs DIR      outra pasta com cytoscape.min.js, dagre.min.js e cytoscape-dagre.js
 
-Sem dependencias externas (apenas biblioteca padrao). Por padrao o HTML carrega
-Cytoscape.js via CDN (unpkg); use --libs para gerar um HTML 100% offline.
+Sem dependencias externas (apenas biblioteca padrao). O HTML embute as bibliotecas da
+pasta libs/, que deve ficar ao lado do script, e abre sem internet. Senhas, chaves,
+tokens e passphrases reconhecidos sao sempre mascarados.
 
 Limitacoes conhecidas:
     - A analise de iRules e heuristica (TCL nao e executado). Condicoes de
@@ -66,7 +69,7 @@ Limitacoes conhecidas:
       variaveis definidas em outra iRule nao sao avaliadas.
     - Os pontos desprotegidos vem so da configuracao: trafego real, assinaturas do
       WAF e excecoes dentro da politica ASM nao sao avaliados.
-    - "else" aparece como "else" (a negacao do if anterior nao e expandida).
+    - "habilitado" em um membro e so configuracao; o qkview lido nao traz a saude.
     - Destinos dinamicos (pool $var, pool [class ...]) aparecem como "dinamico";
       quando o iRule usa um data-group cujos valores sao pools, eles sao ligados.
 """
@@ -74,14 +77,17 @@ Limitacoes conhecidas:
 import argparse
 import csv
 import datetime as _dt
+import hashlib
 import html
 import ipaddress
 import json
 import re
+import secrets
 import socket
 import sys
 import tarfile
 import textwrap
+from collections import Counter
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -371,8 +377,25 @@ def is_ip(s):
 # ---------------------------------------------------------------------------
 
 
+def monitor_spec(items):
+    """Monitores de um pool, membro ou node: 'a', 'a and b' ou 'min N of { a b }'."""
+    names, need = [], ""
+    for words, ch in items or []:
+        if words and words[0] == "monitor":
+            rest = words[1:]
+            if rest[:1] == ["min"] and len(rest) > 1:
+                need, rest = rest[1], rest[2:]
+            names = [full(w) for w in rest + listed(ch) if w not in ("and", "of", "none")]
+    text = ", ".join(short(n) for n in names) or "nenhum"
+    if need:
+        text = "minimo de %s de %d: %s" % (need, len(names), text)
+    elif len(names) > 1:
+        text += " (todos precisam responder)"
+    return {"names": names, "min": need, "text": text}
+
+
 class F5Config:
-    def __init__(self):
+    def __init__(self, anon=None):
         self.virtuals, self.pools, self.nodes = {}, {}, {}
         self.policies, self.irules, self.datagroups = {}, {}, {}
         self.profiles, self.monitors, self.persist, self.snatpools = {}, {}, {}, {}
@@ -382,9 +405,20 @@ class F5Config:
         self.fw_global = {"enforced": None, "staged": None, "ipi": None}
         self.route_domains, self.partition_rd, self.provision = {}, {}, {}
         self.sources = []
+        self.objects = {}  # (tipo tmsh, nome) -> corpo, para a comparacao
+        self.ip_intel, self.pool_status = {}, {}
+        self.has_base = self.has_global = False
+        self.ident = {"host": "", "version": "", "date": "", "files": []}
+        self.anon = anon
 
     # -- carga -------------------------------------------------------------
     def load(self, label, text):
+        m = re.search(r"^#\s*TMSH-VERSION:\s*([\w.]+)", text[:4000], re.M)
+        if m:
+            self.ident["version"] = self.ident["version"] or m.group(1)
+        text = mask_secrets(text)
+        if self.anon:
+            label, text = self.anon.text(label), self.anon.text(text)
         self.sources.append(label)
         if text.startswith("<PL_POLICIES>"):
             self.load_asm_table(text)
@@ -395,18 +429,26 @@ class F5Config:
             except (ValueError, AttributeError) as exc:
                 print("aviso: %s nao e uma resposta JSON valida da API do ASM: %s" % (label, exc), file=sys.stderr)
             return
+        if "status.availability-state" in text:
+            self.load_status(text)
+            return
         for header, body in split_objects(text):
             toks = header_tokens(header)
-            if len(toks) < 3:
+            if len(toks) < 2:
                 continue
+            if toks[0] == "ltm" and toks[1] == "data-group" and re.search(SECRET_NAME, toks[-1], re.I):
+                body = re.sub(r"(?m)^(\s*data[ \t]+)\S.*$", r"\1***", re.sub(r"(?m)^(\s{8,})[^\s{}]+(?= \{)", r"\1***", body))
+            kind_ = " ".join(toks[:-1])
+            if len(toks) > 2 and any(kind_ == p or kind_.startswith(p + " ") for _t, ps in COMPARE for p in ps):
+                self.objects[(kind_, full(toks[-1]))] = body
             raw = "%s {%s}" % (header, body)
-            if toks[0] in ("security", "asm", "net", "sys", "auth"):
+            if toks[0] in ("security", "asm", "net", "sys", "auth", "cm"):
                 try:
                     self._security(toks, body, raw)
                 except Exception as exc:
                     print("aviso: falha ao interpretar '%s': %s" % (header, exc), file=sys.stderr)
                 continue
-            if toks[0] != "ltm":
+            if toks[0] != "ltm" or len(toks) < 3:
                 continue
             kind = toks[1]
             try:
@@ -423,7 +465,7 @@ class F5Config:
                     name = full(toks[2])
                     self.nodes[name] = {
                         "address": kv1(items, "address") or kv1(sub(items, "fqdn"), "name") or base(name),
-                        "raw": raw,
+                        "monitor": monitor_spec(items)["names"], "raw": raw,
                     }
                 elif kind == "policy":
                     self._policy(full(toks[2]), items, raw)
@@ -437,6 +479,7 @@ class F5Config:
                         "parent": ref(kv1(items, "defaults-from"), part_of(name)),
                         "options": listed(sub(items, "options")) if sub(items, "options") is not None else kv(items, "options"),
                         "ciphers": kv1(items, "ciphers"), "cipher_group": ref(kv1(items, "cipher-group"), part_of(name)),
+                        "stream": (kv1(items, "source", ""), kv1(items, "target", "")) if toks[2] == "stream" else None,
                     }
                 elif kind == "monitor" and len(toks) >= 4:
                     self.monitors[full(toks[3])] = {
@@ -449,6 +492,19 @@ class F5Config:
             except Exception as exc:  # nunca derruba a analise por um objeto
                 print("aviso: falha ao interpretar '%s': %s" % (header, exc), file=sys.stderr)
 
+    def load_status(self, text):
+        """Estado real dos membros: saida de 'tmsh show ltm pool members field-fmt'."""
+        for header, body in split_objects(text):
+            toks = header_tokens(header)
+            if toks[:2] != ["ltm", "pool"] or len(toks) < 3:
+                continue
+            pool = full(toks[2])
+            for words, ch in sub(parse_body(body), "members") or []:
+                if words and ch:
+                    self.pool_status[(pool, full(words[0], part_of(pool)))] = {
+                        "state": kv1(ch, "status.availability-state", ""), "enabled": kv1(ch, "status.enabled-state", ""),
+                        "reason": kv1(ch, "status.status-reason", "")}
+
     def _security(self, toks, body, raw):
         """Objetos fora do LTM que definem a protecao dos virtual servers."""
         t2, t3 = tuple(toks[:2]), tuple(toks[:3])
@@ -456,10 +512,15 @@ class F5Config:
         part = part_of(name)
         if t3 == ("security", "firewall", "global-rules"):
             items = parse_body(body)
+            self.has_global = True
             for key, attr in (("enforced", "enforced-policy"), ("staged", "staged-policy")):
                 self.fw_global[key] = ref(kv1(items, attr)) or self.fw_global[key]
         elif t3 == ("security", "ip-intelligence", "global-policy"):
             self.fw_global["ipi"] = ref(kv1(parse_body(body), "ip-intelligence-policy"))
+        elif t3 == ("security", "ip-intelligence", "policy") and len(toks) == 4:
+            items = parse_body(body)
+            cats = ["%s: %s" % (w[0], kv1(ch, "action", "padrao")) for w, ch in sub(items, "blacklist-categories") or [] if w]
+            self.ip_intel[name] = {"raw": raw, "action": kv1(items, "default-action", "drop"), "cats": cats}
         elif t3 in (("security", "firewall", "policy"), ("security", "firewall", "rule-list")) and len(toks) == 4:
             items = parse_body(body)
             table = self.fw_policies if toks[2] == "policy" else self.fw_rulelists
@@ -482,14 +543,22 @@ class F5Config:
             name = "/" + toks[2] if "/" in toks[2] and not toks[2].startswith("/") else name
             self._asm(name, raw, kv1(items, "blocking-mode", ""),
                       "inactive" in words if {"active", "inactive"} & set(words) else None)
+        elif t2 == ("sys", "global-settings"):
+            self.has_base = True
+            self.ident["host"] = kv1(parse_body(body), "hostname", "") or self.ident["host"]
+        elif t2 == ("cm", "device"):
+            items = parse_body(body)
+            if kv1(items, "self-device") == "true" and not self.ident["host"]:
+                self.ident["host"] = kv1(items, "hostname", "") or base(name)
         elif t2 == ("net", "route-domain"):
+            self.has_base = True
             items = parse_body(body)
             self.route_domains[kv1(items, "id") or base(name)] = {
                 "enforced": ref(kv1(items, "fw-enforced-policy"), part), "staged": ref(kv1(items, "fw-staged-policy"), part),
                 "ipi": ref(kv1(items, "ip-intelligence-policy"), part)}
-        elif t2 == ("sys", "provision"):
+        elif t2 == ("sys", "provision") and len(toks) > 2:
             self.provision[toks[2]] = kv1(parse_body(body), "level", "none")
-        elif t2 == ("auth", "partition"):
+        elif t2 == ("auth", "partition") and len(toks) > 2:
             self.partition_rd[toks[2]] = kv1(parse_body(body), "default-route-domain", "0")
 
     def _asm(self, name, raw, mode, inactive):
@@ -638,12 +707,12 @@ class F5Config:
                     state.append("prio %s" % kv1(ch, "priority-group"))
             members.append({
                 "node": base(node), "addr": addr, "port": port,
-                "monitor": kv1(ch, "monitor", "") if ch else "", "state": state,
+                "monitor": monitor_spec(ch)["text"], "state": state, "name": full(mname, part),
             })
         self.pools[name] = {
             "name": name, "raw": raw, "members": members,
             "lb": kv1(items, "load-balancing-mode", "round-robin"),
-            "monitor": kv1(items, "monitor", ""),
+            "monitor": monitor_spec(items),
             "min_up": kv1(items, "min-active-members", ""),
         }
 
@@ -683,121 +752,287 @@ class F5Config:
 # Analise de iRules
 # ---------------------------------------------------------------------------
 
-RE_POOL = re.compile(r"(?<![\w:$.\-\[])(?<!LB::server )(?<!LB::status )pool\s+(\S+)(?:\s+member\s+(\S+)(?:\s+(\d+))?)?")
-RE_NODE = re.compile(r"(?<![\w:$.\-\[])(?<!LB::server )(?<!LB::status )node\s+(\S+)(?:\s+(\d+))?")
-RE_VIRTUAL = re.compile(r"(?<![\w:$.\-\[])virtual\s+(\S+)")
-RE_REDIRECT = re.compile(r"HTTP::redirect\s+(.+)$")
-RE_RESPOND = re.compile(r"HTTP::respond\s+(\d{3})(.*)$")
-RE_REJECT = re.compile(r"(?:^|[{;]\s*)(reject|drop|discard)\s*(?:$|[;}])")
-RE_ASM = re.compile(r"ASM::(enable|disable)\b(?:[ \t]+([^\s;}\]]+))?")
-RE_EVENT = re.compile(r"^\s*when\s+(\w+)", re.M)
-RE_LOCATION = re.compile(r'Location\s+"?([^"\s}]+)', re.I)
+RE_LOCATION = re.compile(r'Location"?\s+(?:"([^"]+)"|\{([^{}]+)\}|((?:\[[^\]]*\]|[^\s"{}])+))', re.I)
+RE_CLOSES = re.compile(r'\bConnection"?\s+"?close\b', re.I)
+ENDS = ("redirect", "respond", "reject")
+CHOOSES = ("pool", "node", "virtual")
 
 
-def _clean_target(t):
-    t = t.strip()
-    while t and t[-1] in "};":
-        t = t[:-1].rstrip()
-    if t.startswith('"') and t.endswith('"') and len(t) > 1:
-        t = t[1:-1]
-    return t
+def tcl_commands(code, i, end):
+    """Comandos de code[i:end]: [(palavras, posicao)]; cada palavra e (texto, inicio do conteudo, se vem entre chaves)."""
+    out, words, start = [], [], i
+    while i < end:
+        c = code[i]
+        if c == "\\" and code[i + 1:i + 2] in ("\n", "\r"):
+            i += 2
+        elif c in "\n;":
+            if words:
+                out.append((words, start))
+                words = []
+            i += 1
+        elif c.isspace() or c == "}":  # '}' solta: codigo cortado; ignora
+            i += 1
+        elif c == "#" and not words:
+            while i < end and code[i] != "\n":
+                i += 2 if code[i] == "\\" else 1
+            i = min(i, end)
+        else:
+            if not words:
+                start = i
+            if c == "{":
+                k = min(_match_brace(code, i, True), end)
+                words.append((code[i + 1:k], i + 1, True))
+                i = k + 1
+                continue
+            j, depth, quoted = i + (c == '"'), 0, c == '"'
+            while j < end:
+                d = code[j]
+                if d == "\\":
+                    j += 2
+                    continue
+                if d == "[":
+                    depth += 1
+                elif d == "]":
+                    depth = max(depth - 1, 0)
+                elif not depth and (d == '"' if quoted else d in " \t\r\n;"):
+                    break
+                j += 1
+            j = min(j, end)
+            words.append((code[i + 1:j] if quoted else code[i:j], i + 1 if quoted else i, False))
+            i = j + 1 if quoted else j
+    if words:
+        out.append((words, start))
+    return out
 
 
-def _ctx_to_cond(stack):
-    parts, sw = [], None
-    for label in stack:
-        if label.startswith("when "):
-            continue
-        if label.startswith("switch"):
-            tail = re.sub(r"^switch\s+(?:-\w+\s+)*(?:--\s+)?", "", label).strip()
-            sw = tail or "switch"
-            continue
-        if sw is not None:
-            case = label.rstrip("-").strip()
-            parts.append("%s = %s" % (sw, case) if case != "default" else "%s = (default)" % sw)
-            sw = None
-            continue
-        lab = re.sub(r"^(if|elseif)\s*", lambda m: m.group(1) + " ", label).strip()
-        parts.append(lab)
-    return " E ".join(parts)
+def tcl_tree(code, i, end):
+    """Comandos com a estrutura de controle: ('cmd', palavras, pos) ou ('se'|'laco', ramos, tem_else)."""
+    tree = []
+    for words, pos in tcl_commands(code, i, end):
+        inside = lambda w: tcl_tree(code, w[1], w[1] + len(w[0]))
+        name = words[0][0]
+        if name in ("elseif", "else") and tree and tree[-1][0] == "se":  # 'else' na linha seguinte
+            words, name, arms = [("if", 0, False)] + words, "if", tree.pop()[1]
+            k = 1
+        else:
+            arms, k = [], 0
+        if name == "if":
+            has_else, before = False, [a[2] for a in arms]
+            while k < len(words):
+                w = words[k][0]
+                if w in ("if", "elseif") and k + 1 < len(words):
+                    cond = " ".join(words[k + 1][0].split())
+                    k += 2
+                    if k < len(words) and words[k][0] == "then":
+                        k += 1
+                    raw = "%s { %s }" % ("elseif" if before else "if", cond)
+                    say = ("senao, se " if before else "") + say_cond(cond)
+                elif w == "else" or words[k][2]:
+                    k, has_else, raw, cond = k + (w == "else"), True, "else", ""
+                    say = "senao (nao casou: %s)" % "; ".join(say_cond(b) for b in before)
+                else:
+                    break
+                if k >= len(words):
+                    break
+                arms.append((raw, say, cond, inside(words[k])))
+                before.append(cond)
+                k += 1
+            tree.append(("se", arms, has_else))
+        elif name == "switch" and len(words) > 2:
+            k, glob = 1, False
+            while k < len(words) and words[k][0].startswith("-"):
+                glob = glob or words[k][0] in ("-glob", "-regexp")
+                k += 1
+                if words[k - 1][0] == "--":
+                    break
+            if k + 1 >= len(words):
+                continue
+            what, cases = words[k][0], words[k + 1:]
+            if len(cases) == 1:
+                w = cases[0]
+                cases = [x for ws, _p in tcl_commands(code, w[1], w[1] + len(w[0])) for x in ws]
+            arms, pats = [], []
+            for pat, body in zip(cases[::2], cases[1::2]):
+                pats.append(pat[0])
+                if body[0] == "-" and not body[2]:
+                    continue
+                other = "default" in pats
+                arms.append(("switch %s = %s" % (what, "(default)" if other else " | ".join(pats)),
+                             "%s = nenhum dos outros casos" % say_cond(what) if other else
+                             "%s %s %s" % (say_cond(what), "casa com" if glob else "=", " ou ".join(pats)), what, inside(body)))
+                pats = []
+            tree.append(("se", arms, any(a[0].endswith("(default)") for a in arms)))
+        elif name in ("while", "foreach", "for") and len(words) > 2:
+            tree.append(("laco", [("", "", "", inside(words[-1]))], False))
+        elif name in ("catch", "after", "eval") and any(w[2] for w in words[1:]):
+            tree.append(("laco" if name == "after" else "grupo", [("", "", "", inside(next(w for w in words[1:] if w[2])))], name != "after"))
+        else:
+            tree.append(("cmd", words, pos))
+    return tree
+
+
+SAY = [(re.compile(rx), txt) for rx, txt in (
+    (r"\[\s*string\s+(?:tolower|toupper|trim)\s+(\[[^\[\]]*\])\s*\]", r"\1"),
+    (r"\[\s*HTTP::(path|uri|host|method|status|query)(?:\s+-normalized)?\s*\]", r"\1"),
+    (r"\[\s*HTTP::header(?:\s+value)?\s+\"?([\w-]+)\"?\s*\]", r"cabecalho \1"),
+    (r"\[\s*HTTP::cookie(?:\s+value)?\s+\"?([\w.-]+)\"?\s*\]", r"cookie \1"),
+    (r"\[\s*IP::(?:client|remote)_addr\s*\]", "IP de origem"),
+    (r"\[\s*class\s+match\s+(?:--\s+)?(.+?)\s+(?:equals|eq)\s+([^\s\]]+)\s*\]", r"\1 na lista \2"),
+    (r"\s*(?<![=!<>])==\s*|\s+(?:eq|equals)\s+", " = "), (r"\s+ne\s+", " != "),
+    (r"\s+contains\b\s*", " contem "), (r"\s+starts_with\b\s*", " comeca com "), (r"\s+ends_with\b\s*", " termina com "),
+    (r"\s+(?:matches_glob|matches_regex|matches)\s+", " casa com "),
+    (r"\s*(?:&&|\s(?:and)\s)\s*", " E "), (r"\s*(?:\|\||\s(?:or)\s)\s*", " OU "), (r"(?:^|(?<=[\s(]))not\s+|!\s*(?=[\[(])", "NAO "),
+    (r"\"([^\"\s]+)\"", r"\1"),
+)]
+
+
+def say_cond(cond):
+    """Condicao da iRule em texto curto; o que nao for reconhecido fica como esta no codigo."""
+    for rx, txt in SAY:
+        cond = rx.sub(txt, cond)
+    return " ".join(cond.split())
+
+
+def stream_pairs(expr):
+    """'@a@b@ @c@d@' -> [(a, b), (c, d)]; o primeiro caractere e o delimitador."""
+    out, s = [], expr.strip()
+    while s:
+        parts = s[1:].split(s[0], 2)
+        if len(parts) < 3:
+            break
+        out.append((parts[0], parts[1]))
+        s = parts[2].strip()
+    return out
+
+
+def tcl_action(words, text):
+    """Comando -> (tipo, alvo, membro). Tipos sem destino comecam com '-' e so descrevem o que a iRule faz."""
+    name, args = words[0][0], [w[0].strip() for w in words[1:]]
+    rest = " ".join(args)
+    if name == "LB::reselect" and args:
+        name, args = args[0], args[1:]
+    if name == "pool" and args:
+        member = args[2] + (":" + args[3] if len(args) > 3 else "") if len(args) > 2 and args[1] == "member" else ""
+        return "pool", args[0], member
+    if name == "node" and args:
+        return "node", args[0] + (":" + args[1] if len(args) > 1 else ""), ""
+    if name == "virtual" and args and args[0] != "name":
+        return "virtual", args[0], ""
+    if name == "HTTP::redirect":
+        return "redirect", rest, ""
+    if name == "HTTP::respond" and args:
+        loc = RE_LOCATION.search(text)
+        return "respond", args[0] + (" -> " + next(g for g in loc.groups() if g) if loc else ""), ""
+    if name in ("reject", "drop", "discard"):
+        return "reject", name, ""
+    if name == "ASM::enable":
+        return "waf", args[0] if args else "", ""
+    if name == "ASM::disable":
+        return "waf-off", "", ""
+    if name in ("HTTP::path", "HTTP::uri", "HTTP::query", "HTTP::host", "HTTP::method") and args and not args[0].startswith("-"):
+        return "rewrite", "%s -> %s" % (name[6:], rest), ""
+    if name in ("HTTP::header", "HTTP::cookie") and args and args[0] in ("replace", "insert", "remove"):
+        what = "%s %s" % ("cabecalho" if name[6:] == "header" else "cookie", args[1] if len(args) > 1 else "")
+        if args[0] == "remove":
+            return "rewrite", "remove " + what, ""
+        return "rewrite", "%s%s -> %s" % ("" if args[0] == "replace" else "insere ", what, " ".join(args[2:]) or '""'), ""
+    if name == "STREAM::expression" and args:
+        pairs = stream_pairs(args[0])
+        return "rewrite", "troca no conteudo:\n" + ("\n".join("%s -> %s" % (a, b or '""') for a, b in pairs) or args[0]), ""
+    if name == "STREAM::enable":
+        return "rewrite", "liga o stream", ""
+    if name == "event" and args and args[-1] == "disable" or name == "event" and args[:2] == ["disable", "all"]:
+        return "-evento", "all" if "all" in args else (args[0] if len(args) > 1 else ""), ""
+    what = {"set": "grava variaveis", "incr": "grava variaveis", "append": "grava variaveis", "lappend": "grava variaveis",
+            "table": "usa a tabela de sessao (table)", "log": "registra log", "HSL::send": "registra log", "persist": "define persistencia",
+            "snat": "define SNAT", "snatpool": "define SNAT", "STREAM::disable": "desliga o stream", "return": "", "event": "",
+            "HTTP::collect": "coleta o corpo da mensagem", "HTTP::release": "libera o corpo coletado", "HTTP::close": "fecha a conexao",
+            "TCP::close": "fecha a conexao", "call": "chama o proc " + (args[0] if args else ""),
+            "binary": "interpreta dados binarios", "SSL::extensions": "le extensoes do TLS",
+            "COMPRESS::disable": "desliga a compressao", "HTTP::disable": "desliga o perfil HTTP",
+            "SSL::disable": "desliga o TLS " + rest}.get(name, "executa " + name)
+    return "-faz", what, ""
+
+
+def irule_blocks(code):
+    """Blocos 'when' da iRule: evento, priority (padrao 500), linhas, arvore de comandos e acoes com suas condicoes."""
+    out, prio = [], 500
+    line = lambda pos: code.count("\n", 0, pos) + 1
+
+    def walk(tree, conds, path, block):
+        for n, item in enumerate(tree):
+            if item[0] != "cmd":
+                for a, (raw, say, _c, inner) in enumerate(item[1]):
+                    walk(inner, conds + [(raw, say)] if raw else conds, path + (n, a), block)
+                continue
+            words, pos = item[1], item[2]
+            last = words[-1]
+            text = code[pos:last[1] + len(last[0]) + 1].strip()
+            kind, target, member = tcl_action(words, text)
+            block["acts"].append({
+                "kind": kind, "target": " ".join(target.split(" ")) if kind != "rewrite" else target, "member": member,
+                "event": block["event"], "line": line(pos), "text": text, "path": path,
+                "cond": " E ".join(c[0] for c in conds), "say": " E ".join(c[1] for c in conds),
+                "closes": words[0][0] in ("TCP::close", "HTTP::close", "reject", "drop", "discard")
+                or words[0][0] == "HTTP::respond" and bool(RE_CLOSES.search(text))})
+
+    for words, pos in tcl_commands(code, 0, len(code)):
+        names = [w[0] for w in words]
+        if names[0] == "priority" and len(names) > 1 and names[1].isdigit():
+            prio = int(names[1])  # fora dos blocos, vale para os eventos seguintes
+        elif names[0] == "when" and len(names) > 2 and words[-1][2]:
+            own = names.index("priority") + 1 if "priority" in names else 0
+            body = words[-1]
+            block = {"event": names[1], "priority": int(names[own]) if own and names[own].isdigit() else prio,
+                     "first": line(pos), "last": line(body[1] + len(body[0])), "acts": [],
+                     "tree": tcl_tree(code, body[1], body[1] + len(body[0]))}
+            walk(block["tree"], [], (), block)
+            # expressao e liga/desliga do stream na mesma condicao formam um passo so
+            exprs = {a["path"]: a for a in block["acts"] if a["target"].startswith("troca no conteudo")}
+            for a in [a for a in block["acts"] if a["target"] == "liga o stream" and a["path"] in exprs]:
+                block["acts"].remove(a)
+                exprs[a["path"]]["target"] += "\n(stream ligado aqui)"
+            block["stops"] = [a for a in block["acts"] if a["kind"] == "-evento"]
+            out.append(block)
+    return out
 
 
 def analyze_irule(code):
-    """Retorna destinos encontrados com evento e condicao."""
-    findings, stack = [], []
-    for ln, raw in enumerate(code.split("\n"), 1):
-        s = raw.strip()
-        if not s or s.startswith("#"):
+    """Destinos e reescritas encontrados, com evento e condicao."""
+    return [a for b in irule_blocks(code) for a in b["acts"] if a["kind"][0] != "-"]
+
+
+def describe(block):
+    """O que faz um bloco sem destino de trafego."""
+    acts = [a for a in block["acts"] if a["kind"] == "-faz" and a["target"]]
+    out = list(dict.fromkeys(a["target"] for a in acts))
+    if any(a["target"] == "grava variaveis" for a in acts):
+        names = dict.fromkeys(a["text"].split()[1] for a in acts if a["target"] == "grava variaveis" and len(a["text"].split()) > 1)
+        i = out.index("grava variaveis")
+        out[i] = "%sgrava variaveis: %s" % ("so " if len(out) == 1 else "", ", ".join(list(names)[:4]) + (" +%d" % (len(names) - 4) if len(names) > 4 else ""))
+    if len(out) > 4:
+        out = out[:4] + ["+%d acoes" % (len(out) - 4)]
+    return "; ".join(out) or ("so desabilita eventos" if block["stops"] else "nao executa nada")
+
+
+def covers(tree, kinds):
+    """(todos os caminhos executam uma acao de kinds, algum caminho sai antes com 'return')."""
+    leaves = False
+    for item in tree:
+        if item[0] == "cmd":
+            if tcl_action(item[1], "")[0] in kinds:
+                return not leaves, leaves
+            if item[1][0][0] == "return":
+                return False, True
             continue
-        while s.startswith("}"):
-            if stack:
-                stack.pop()
-            s = s[1:].lstrip()
-        if not s:
+        arms = [covers(a[3], kinds) for a in item[1]]
+        if item[0] == "laco":
+            leaves = leaves or any(lv for _c, lv in arms)
             continue
-        clean = s.replace("\\{", "").replace("\\}", "")
-        opens, closes = clean.count("{"), clean.count("}")
-        event = next((l[5:].split()[0] for l in stack if l.startswith("when ") and len(l.split()) > 1), "")
-        cond = _ctx_to_cond(stack)
-        inline = ""
-        if opens and opens == closes and clean.rstrip().endswith("}"):
-            # bloco de uma linha: 'if { cond } { pool x }' ou '"/manut*" { node ... }'
-            depth, k = 0, len(clean.rstrip()) - 1
-            while k >= 0:
-                if clean[k] == "}":
-                    depth += 1
-                elif clean[k] == "{":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                k -= 1
-            head = clean[:k].strip() if k > 0 else ""
-            if head:
-                inline = _ctx_to_cond(stack + [head])
-        if not s.startswith("log "):
-            found = []
-            for m in RE_POOL.finditer(s):
-                found.append(("pool", _clean_target(m.group(1)), m.group(2) or ""))
-            for m in RE_NODE.finditer(s):
-                found.append(("node", _clean_target(m.group(1)) + ((":" + m.group(2)) if m.group(2) else ""), ""))
-            for m in RE_VIRTUAL.finditer(s):
-                t = _clean_target(m.group(1))
-                if t != "name":
-                    found.append(("virtual", t, ""))
-            m = RE_REDIRECT.search(s)
-            if m:
-                found.append(("redirect", _clean_target(m.group(1)), ""))
-            m = RE_RESPOND.search(s)
-            if m:
-                code_ = m.group(1)
-                loc = RE_LOCATION.search(m.group(2))
-                found.append(("respond", code_ + ((" -> " + loc.group(1)) if loc else ""), ""))
-            m = RE_REJECT.search(s)
-            if m:
-                found.append(("reject", m.group(1), ""))
-            for m in RE_ASM.finditer(s):
-                if m.group(1) == "enable":
-                    found.append(("waf", _clean_target(m.group(2) or ""), ""))
-                else:
-                    found.append(("waf-off", "", ""))
-            for kind, target, member in found:
-                c = inline or cond
-                findings.append({
-                    "kind": kind, "target": target, "member": member,
-                    "event": event, "cond": c, "line": ln, "text": s,
-                })
-        net = opens - closes
-        if net > 0:
-            label = s[:-1].strip() if s.endswith("{") else s
-            if label.startswith("when "):
-                label = "when " + " ".join(label[5:].split()[:1])
-            for _ in range(net):
-                stack.append(label)
-        elif net < 0:
-            for _ in range(-net):
-                if stack:
-                    stack.pop()
-    return findings
+        leaves = leaves or any(lv for _c, lv in arms)
+        if arms and item[2] and all(c for c, _l in arms):
+            return not leaves, leaves
+    return False, leaves
 
 
 # Posicao de cada evento no processamento de uma conexao. AFM, WAF e escolha do pool
@@ -815,32 +1050,6 @@ EVENT_RANK = {
     "HTTP_RESPONSE_RELEASE": 94, "SERVER_CLOSED": 96, "CLIENT_CLOSED": 98,
 }
 AFM_RANK, WAF_RANK, POOL_RANK, UNKNOWN_RANK = 20, 60, 70, 99
-RE_BLOCK = re.compile(r"^[ \t]*(?:priority[ \t]+(\d+)|when[ \t]+(\w+)([^{\n]*)\{)", re.M)
-EFFECTS = [
-    (r"HTTP::(?:path|uri)\s+[^\]\s]", "reescreve a URL"), (r"HTTP::header\s+(?:insert|replace|remove)", "altera cabecalhos"),
-    (r"HTTP::cookie\s+(?:insert|remove)", "altera cookies"), (r"STREAM::(?:expression|enable)", "altera o conteudo"),
-    (r"(?<![\w:])persist\s", "define persistencia"), (r"(?<![\w:])snat(?:pool)?\s", "define SNAT"), (r"(?<![\w:])log\s", "registra log"),
-]
-
-
-def irule_blocks(code):
-    """Blocos 'when' da iRule: evento, priority (padrao 500), linhas e efeitos sem destino."""
-    out, pos, prio = [], 0, 500
-    while True:
-        m = RE_BLOCK.search(code, pos)
-        if not m:
-            return out
-        if m.group(1):  # 'priority N' fora dos blocos vale para os eventos seguintes
-            prio, pos = int(m.group(1)), m.end()
-            continue
-        end = _match_brace(code, m.end() - 1, True)
-        own = re.search(r"priority\s+(\d+)", m.group(3))
-        body = "\n".join(l for l in code[m.end():end].split("\n") if not l.strip().startswith("#"))
-        out.append({"event": m.group(2), "priority": int(own.group(1)) if own else prio,
-                    "first": code.count("\n", 0, m.end()) + 1, "last": code.count("\n", 0, end) + 1,
-                    "effects": [txt for rx, txt in EFFECTS if re.search(rx, body)],
-                    "stops": bool(re.search(r"(?<![\w:])event\s+(?:\w+\s+)?disable", body))})
-        pos = end + 1
 
 
 def policy_event(rule):
@@ -1238,6 +1447,263 @@ def resolve_fqdns(recs):
 
 
 # ---------------------------------------------------------------------------
+# Segredos (sempre mascarados) e anonimizacao (--anonimizar)
+# ---------------------------------------------------------------------------
+
+SECRET_NAME = (r"(?:passw(?:or)?d|passphrase|passwd|pwd|senha|segredo|secret|token|bearer|credential|community|"
+               r"(?:api|private|shared|auth|encryption|access|secret|hmac|aes|crypto)[-_]?key)[\w-]*")
+_LIT = r'(\\?"(?:\\.|[^"\\\n])*"|[^\s"\'{}\[\]$;&<>]+)'
+SECRET_RES = [re.compile(rx, re.I | re.M) for rx in (
+    # chave de configuracao no inicio da linha, 'set nome valor', 'insert nome valor'
+    r'((?:^[ \t]*|\bset[ \t]+|\bappend[ \t]+|\{[ \t]*|\binsert[ \t]+|\breplace[ \t]+|\bname[ \t]+)"?(?:static::|::)?[\w-]*?'
+    + SECRET_NAME + r'"?[ \t]+(?:value[ \t]+)?)' + _LIT,
+    # nome=valor, nome: valor
+    r'(' + SECRET_NAME + r'\\?["\'\])}]*[ \t]*(?<![:=])[:=](?![:=])[ \t]*)' + _LIT,
+    # comparacao com texto fixo
+    r'(' + SECRET_NAME + r'["\])}]*[ \t]*(?:eq|ne|equals|contains|starts_with|==|!=)[ \t]*)("(?:\\.|[^"\\\n])*")',
+    r'(\bset[ \t]+\S*key\w*[ \t]+)("(?:\\.|[^"\\\n]){8,}"|[^\s"{}\[\]$;]{8,})',
+    r'(\b(?:AES::(?:encrypt|decrypt)|b64encode)[ \t]+|-(?:key|iv)[ \t]+)("(?:\\.|[^"\\\n])*"|[^\s"{}\[\]$;-][^\s"{}\[\]$;]*)',
+    r'(\b(?:basic|bearer|digest)[ \t]+(?!auth|realm))([\w+/=.~-]{6,})',
+)]
+SECRET_RAW = [(re.compile(rx, re.M), txt) for rx, txt in (
+    (r"(://[^\s/:@\"]+:)(?!\d{1,5}@)[^\s/@\"$\[]+(?=@)", r"\1***"),
+    (r"\$M\$[^\s\"]+|\$[0-9a-z]{1,2}\$[^\s\"]{8,}", "***"),
+    (r"\beyJ[\w-]{8,}\.[\w.-]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b[0-9a-fA-F]{32,}\b", "***"),
+    (r"(?<![\w/+.-])(?=[A-Za-z+/]*\d)(?=[A-Z0-9+/]*[a-z])(?=[a-z0-9+/]*[A-Z])[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}(?![\w.-])", "***"),
+)]
+NOT_SECRET = re.compile(r"(?:none|enabled?|disabled?|yes|no|true|false|\d{1,3}|\*{3}|[<>=!&|]+)$", re.I)
+
+
+def mask_secrets(text):
+    """Troca senhas, chaves, tokens e passphrases por ***, sem mudar linhas nem chaves do arquivo."""
+    text = re.sub(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----)(.*?)(-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+                  lambda m: m.group(1) + "***" + "\n" * m.group(2).count("\n") + m.group(3), text, flags=re.S)
+
+    def hide(m):
+        name, val = m.group(1), m.group(2)
+        bare = val.replace('\\"', "").strip('"')
+        if not bare or bare[0] in "$[" or NOT_SECRET.match(bare) or (bare[0] == "/" and re.search(r"key\W*$", name, re.I)):
+            return m.group(0)
+        q = val[:2] if val.startswith('\\"') else '"' if val[0] == '"' else ""
+        return name + q + "***" + "".join(c for c in bare if c in "{}") + q
+    for rx in SECRET_RES:
+        text = rx.sub(hide, text)
+    for rx, txt in SECRET_RAW:
+        text = rx.sub(txt, text)
+    return text
+
+
+# Palavras tecnicas que a anonimizacao mantem. Todo o resto e trocado: na duvida, esconde.
+KEEP_WORDS = set("""
+accept accepted access acl action actions active add addr address addresses admin after agent align alive all allow alternate always and answer any
+api app append application apply array asc asm async attack auth authorization auto automap autopopulate availability available avr awaf
+back backup bad base basic begin bigip binary blacklist block blocked blocking body bool bot break br browser buffer bypass byte bytes
+cache call case cat catch categories category cert certificate certs chain challenge change char charset check chunked cipher ciphers class clean clear
+client clientssl clienthello close cluster cm code collect collected com command common comp compress compression con cond condition conditions conf config
+connect connection connections content context continue control controls cookie copy count cp create creation criteria crl crt css csv current custom
+data database datagram datagroup date day days db debug decisively decode decrypt decr default defaults define definition defense delete deny des description
+dest destination detach detect dev dg digest dir direct disable disabled discard discover dns do domain done dont dos down drop dst dtls dynamic
+each echo edit else elseif empty enable enabled encode encoding encrypt encryption end ends enforced enforcement enforcementmode ends entry eq equal equals err error errors etag eval event events
+exclude execute exists exit expect expected expiration expire expires expr expression ext extension external
+facility fail failed failover fallback false fast fastl fastest fasthttp fcp feature field file files filter fin final find findclass findstr first flag flg flow flush folder for force forced
+foreach format forward forwarded forwarding found fqdn fragments from front frontend ftp full fullpath fw
+gateway general geo get getfield gif global gmt go group groups gtm gzip half handler handshake has hash head header headers health hello high hit hold home hop host hostname hosts hour hours
+hml homolog hsl html http httponly https httpcompression httpclass
+icmp icon id idle idx if ignore image images img in inactive inband incr index info inherit inherited init initial inline input insert inspect instance int integer intelligence interface interfaces internal interno interval invalid ip iprep irule irules is item items
+java javascript join js json just keep key keys kill
+label language last lappend latest layer lb ldap ldaps least length level lib limit limits line lindex linux list listen listener llength load local localhost location lock log logging login logout loop low lower lowest lws lsearch lrange lreplace lsort
+mac main maintenance manager manual mask match matched matches matchclass max maximum media member members message metadata method methods mgmt min minimum minute minutes missing mode modified module monitor monitors month move ms mssql mysql multi multipart
+name names native ne net network never new next no node nodes none normal normalized not notify now null number
+object of off offline ok old on one oneconnect only open operator option options or order ordinal origin original other out output override
+packet page parent parse partition pass passive password path paths payload pem pending percent performance permanent persist persistence ping plain plugin png policies policy pool pools port portal ports post pre preserve primary priority private proc process prod producao product profile profiles protection proto protocol provision proxy public pull push put
+query queue queued quit range rate ratio raw rd read real realm realservers reason receive recommended record records recursive recv redir redirect ref refresh regex regexp region register regsub reject rejects release reload remote remove renegotiation replace request requests require required requires reselect reset resource respond response responses result retry return reuse reverse robin role root rotate round route router rows row rsa rst rtsp rule rules running
+safe same san scan schedule scheme script scripts sec second seconds secondary secret secure security select selected self selective send sent seq serial server servers serverhello servername serverssl service services session sessions set severity sha shared shutdown signature sigs simple single sip size skip slow small smtp snat snatpool sni snmp socket sort source spdy sql src ssh ssl staged standard start started starts state static station statistics stats status step stop storage store stream strict string strings strip strategy strlen sub subject submit subnet substr success suffix summary switch sync syn sys syslog system
+table tables tag tcl tcp tcplen telnet temp template test teste text then throttle time timeout timer times timestamp timing title tls tlsv tm tmm tmsh to token tolower top total toupper trace traffic transfer translate translation transparent trim trimleft trimright true trunk trust trusted try ttl type types udp unavailable unchecked undefined uncompressed unique unit unknown unset until up update upload upper uri url urls use used user users usr utf
+valid validate value values var variable vary vlan vlans version via vip violation virtual virtuals vs waf wait warn warning web webacceleration websecurity webcache websocket when while white whitelist wildcard window with without work worker write ws www
+xff xhtml xml year yes zero zone zones
+br net org gov edu jus mil leg mp local lan corp intranet example
+pl flg cn ou dc st tcpdump ecdhe ecdsa dhe aes gcm cbc rc md sslv ciphersuites
+common-name f v x y z a l
+fifo observed predictive dynamic-ratio sessions mptcp mobile progressive wan optimized optimize caching stronger dsr rn nr crlf
+mozilla chrome safari firefox edge msie windows android iphone
+max-age nosniff sameorigin origin allow-from referrer hsts includesubdomains preload samesite lax
+clientside serverside contains balancing best bi bidir directional big checksum comment compatible device devices explicit firewall insecure
+internet legacy lists nat netmask objects reply revision rewrite settings sig svc target targets translated verification acceleration iso master
+tmp len the this random aggregated side at chars allowed dscp ttl mss nagle keepalive linger closing syncookie hw offload vary ciphergroup
+bandwidth responder stapling ocsp crldp tmsh cli guid uuid hex oct dec regsub scan cookies hdr req resp ctx idx cnt ret res buf
+pop imap imaps pops rdp alt
+tmos ltm apm afm asa vdom fortigate paloalto pan os panos static twice arquivo equipamento qkview tar gz bash log local
+sem com para por quando se nao ou de do da dos das em um uma e o os as que
+""".replace("-", " ").split())
+KEEP_WORDS |= {w.lower() for ev in EVENT_RANK for w in ev.split("_")}
+ANON_NETS = [ipaddress.ip_network("198.18.0.0/15"), ipaddress.ip_network("240.0.0.0/4")]
+RE_ANON = re.compile(
+    r"(?P<mac>(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:]))"
+    r"|(?P<v4>(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d)(?P<len>/\d{1,2}(?!\d))?)"
+    r"|(?P<v6>(?<![\w:])[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:]*(?![\w:]))"
+    r"|(?P<keep>\b[A-Z][A-Z0-9]*::\w+|\\[nrt]|%[0-9A-Fa-f]{2})"
+    r"|(?P<host>(?:[^\W_][\w-]*\.)+(?:(?:com|gov|org|net|edu|jus|mil|leg|mp|def|tc|co|ac)\.[A-Za-z]{2}"
+    r"|(?!js\b|gz\b|md\b|py\b|sh\b|cs\b|do\b)[A-Za-z]{2}|com|net|org|gov|edu|mil|info|biz|app|dev|cloud|local|lan|corp|intra|intranet|internal|online|site|tech)(?![A-Za-z0-9-]))"
+    r"|(?P<num>(?<!\d)\d{7,}(?!\d))"
+    r"|(?P<word>[^\W\d_]{2,})")
+
+
+class Anonymizer:
+    """Troca nomes, IPs, hosts e certificados por valores ficticios, sempre os mesmos dentro de uma execucao."""
+
+    def __init__(self):
+        self.key, self.seen = secrets.token_bytes(16), {}
+
+    def _n(self, kind, value):
+        table = self.seen.setdefault(kind, {})
+        return table.setdefault(value, len(table))
+
+    def word(self, w):
+        low = w.lower()
+        if low in KEEP_WORDS:
+            return w
+        style = 0 if w == low else 1 if w == w.upper() else 2 if w == w.capitalize() else 3
+        n, code = self._n("word", low if style < 3 else w), ""
+        while True:  # so letras: um numero ao lado do nome nao se confunde com ele
+            n, r = divmod(n, 26)
+            code = chr(97 + r) + code
+            if not n:
+                break
+            n -= 1
+        fake = "nome" + code
+        return (fake, fake.upper(), fake.capitalize(), "no" + "Me" + code)[style]
+
+    def v4(self, text):
+        ip, _, plen = text.partition("/")
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            return text
+        n = int(addr)
+        top = n >> 24
+        if top in (0, 127) or top >= 224:  # mascaras, qualquer origem, multicast
+            return text
+        if addr.is_global:
+            i = self._n("net", n >> 8)
+            net = (int(ANON_NETS[0][0]) >> 8) + i if i < 512 else (int(ANON_NETS[1][0]) >> 8) + i - 512
+        else:  # embaralha a rede sem sair da faixa privada; redes que contem outras continuam contendo
+            fixed = 8 if top == 10 else 12 if top == 172 else 10 if top == 100 else 16
+            net = n >> 8
+            for bit in range(fixed, 24):
+                prefix = b"%d:%d" % (bit, n >> (32 - bit))
+                net ^= (hashlib.sha256(self.key + prefix).digest()[0] & 1) << (23 - bit)
+        n = (net << 8) | (n & 255)
+        if plen and int(plen) <= 32:
+            n &= (0xFFFFFFFF << (32 - int(plen))) & 0xFFFFFFFF
+        return str(ipaddress.IPv4Address(n)) + ("/" + plen if plen else "")
+
+    def _sub(self, m):
+        kind, s = m.lastgroup, m.group(0)
+        if m.group("v4"):
+            return self.v4(s)
+        if kind == "mac":
+            return "02:00:00:%02x:%02x:%02x" % tuple(self._n("mac", s.lower()).to_bytes(3, "big"))
+        if kind == "v6":
+            try:
+                addr = ipaddress.IPv6Address(s)
+            except ValueError:
+                return re.sub(r"[^\W\d_]{2,}", lambda w: self.word(w.group(0)), s)
+            if int(addr) < 2:
+                return s
+            return ("2001:db8::%x" if addr.is_global else "fd00::%x") % (self._n("v6", addr) + 1)
+        if kind == "host":
+            labels = re.sub(r"\.(?:(?:com|gov|org|net|edu|jus|mil|leg|mp|def|tc|co|ac)\.)?[A-Za-z]+$", "", s)
+            return re.sub(r"[^\W\d_]{2,}|\d{7,}", lambda w: self._loose(w.group(0)), labels) + ".example"
+        return s if kind == "keep" else self._loose(s)
+
+    def _loose(self, s):
+        return str(9000000 + self._n("num", s)) if s.isdigit() else self.word(s)
+
+    def text(self, s):
+        return RE_ANON.sub(self._sub, s)
+
+    def deep(self, obj):
+        if isinstance(obj, str):
+            return self.text(obj)
+        if isinstance(obj, (list, tuple, set)):
+            return type(obj)(self.deep(x) for x in obj)
+        return {k: self.deep(v) for k, v in obj.items()} if isinstance(obj, dict) else obj
+
+
+# ---------------------------------------------------------------------------
+# Comparacao entre dois equipamentos
+# ---------------------------------------------------------------------------
+
+COMPARE = [  # (titulo, prefixos do cabecalho tmsh)
+    ("Virtual servers", ("ltm virtual",)), ("Pools", ("ltm pool",)), ("iRules", ("ltm rule",)),
+    ("Policies (LTM, WAF e AFM)", ("ltm policy", "asm policy", "security firewall policy", "security firewall rule-list",
+                                   "security ip-intelligence policy")),
+    ("Perfis", ("ltm profile", "security dos profile", "security bot-defense profile")),
+    ("Monitores, persistencia, SNAT e data-groups", ("ltm monitor", "ltm persistence", "ltm snatpool", "ltm data-group")),
+]
+IGNORED_KEYS = ("creation-time", "last-modified-time", "checksum", "revision", "status")
+RE_ANY_IP = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?:%\d+)?(?:/\d{1,2})?(?!\d)|(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])")
+
+
+def config_lines(header, body):
+    """Configuracao em linhas comparaveis, sem datas e sem depender da ordem dos campos."""
+    if header.startswith("ltm rule"):
+        return [l.strip() for l in body.split("\n") if l.strip() and not l.strip().startswith(("definition-signature", "verification-"))]
+    out = []
+
+    def walk(items, path):
+        for words, ch in items:
+            key = " ".join(words)
+            if not path and words and words[0] in IGNORED_KEYS:
+                continue
+            if ch is None:
+                out.append(" > ".join(path + [key]))
+            elif words and path == [] and header.startswith("ltm virtual") and words[0] in ("rules", "policies"):
+                out.append("%s, na ordem: %s" % (key, ", ".join(listed(ch)) or "nenhuma"))
+            elif not ch:
+                out.append(" > ".join(path + [key]))
+            else:
+                if header.startswith("security firewall") and path == [] and key == "rules":
+                    out.append("ordem das regras: " + ", ".join(" ".join(w) for w, _c in ch))
+                walk(ch, path + [key])
+    walk(parse_body(body), [])
+    return out
+
+
+def compare(a, b):
+    """Diferencas entre dois F5Config: so em um, diferentes e diferentes apenas nos IPs."""
+    groups = []
+    for title, prefixes in COMPARE:
+        pick = lambda cfg: {k: v for k, v in cfg.objects.items() if any(k[0] == p or k[0].startswith(p + " ") for p in prefixes)}
+        oa, ob = pick(a), pick(b)
+        name = lambda k: "%s (%s)" % (short(k[1]), k[0].split(" ", 1)[1]) if len(set(x[0] for x in list(oa) + list(ob))) > 1 else short(k[1])
+        diff, only_ip, same = [], [], 0
+        for k in sorted(set(oa) & set(ob), key=lambda k: k[1]):
+            la, lb = Counter(config_lines(k[0], oa[k])), Counter(config_lines(k[0], ob[k]))
+            left, right = list((la - lb).elements()), list((lb - la).elements())
+            if not left and not right:
+                same += 1
+                continue
+            ips, masked = [], {}
+            for line in right:
+                masked.setdefault(RE_ANY_IP.sub("<IP>", line), []).append(line)
+            rest = []
+            for line in left:
+                twin = masked.get(RE_ANY_IP.sub("<IP>", line))
+                if twin and RE_ANY_IP.search(line):
+                    ips.append([line, twin.pop(0)])
+                else:
+                    rest.append(line)
+            right = [x for xs in masked.values() for x in xs]
+            row = {"name": name(k), "a": rest, "b": right, "ip": ips}
+            (diff if rest or right else only_ip).append(row)
+        groups.append({"title": title, "onlyA": [name(k) for k in sorted(set(oa) - set(ob), key=lambda k: k[1])],
+                       "onlyB": [name(k) for k in sorted(set(ob) - set(oa), key=lambda k: k[1])],
+                       "diff": diff, "ip": only_ip, "same": same})
+    return groups
+
+
+# ---------------------------------------------------------------------------
 # Grafo
 # ---------------------------------------------------------------------------
 
@@ -1280,6 +1746,10 @@ def fw_catch_all(rules):
     return None
 
 
+def member_state(state):
+    return {"available": "up", "offline": "down"}.get(state, state or "estado desconhecido")
+
+
 class Graph:
     def __init__(self):
         self.nodes, self.edges, self._ek = {}, [], set()
@@ -1310,12 +1780,16 @@ BUILTIN_PROFILES = {
 }
 
 
+EDGE_LABELS = {"waf": "habilita WAF", "waf-off": "desabilita WAF", "rewrite": "altera"}
+
+
 class Builder:
     def __init__(self, cfg, nats=None, fqdns=None):
         self.cfg, self.nats, self.fqdns = cfg, nats or [], fqdns or {}
         self.g = Graph()
         self.alerts, self.flows = [], []
         self.branches = {}  # ("policy"|"irule", nome) -> ramos condicao -> destinos
+        self.shared = {}  # alerta de VS -> [vs]
         self.vs_up = {}  # vs -> {'nat': [...], 'fqdn': [...], 'exposure': str}
 
     # -- nos de destino ------------------------------------------------------
@@ -1327,20 +1801,29 @@ class Builder:
         if not p:
             self.alerts.append("Pool referenciado mas nao encontrado: %s" % pname)
             return self.g.node(nid, "missing", "pool %s\n(nao encontrado)" % short(pname), fields=[["Referencia", pname]])
-        mon = p["monitor"] or "nenhum"
-        fields = [["Pool", pname], ["Balanceamento", p["lb"]], ["Monitor", mon],
+        mons = p["monitor"]["names"]
+        fields = [["Pool", pname], ["Balanceamento", p["lb"]], ["Monitor", p["monitor"]["text"]],
                   ["Membros", str(len(p["members"]))]]
         if p["min_up"]:
             fields.append(["Min. membros ativos", p["min_up"]])
-        mons = [m for m in re.findall(r"/[\w./-]+", mon) if m in self.cfg.monitors]
         for m in mons:
-            mi = self.cfg.monitors[m]
+            mi = self.cfg.monitors.get(m)
+            if not mi:
+                fields.append(["Monitor " + short(m), "definicao nao consta na configuracao lida (pode ser padrao do sistema)"])
+                continue
             det = mi["type"]
             if mi["send"]:
                 det += "\nsend: " + mi["send"]
             if mi["recv"]:
                 det += "\nrecv: " + mi["recv"]
             fields.append(["Monitor " + short(m), det])
+        if not mons and p["members"]:
+            own = [m for m in p["members"] if m["monitor"] != "nenhum"]
+            nodes = [m for m in p["members"] if (self.cfg.nodes.get(full(m["node"], part_of(m["name"]))) or {}).get("monitor")]
+            if len(own) < len(p["members"]):
+                self.alerts.append("Pool sem monitor: %s. %s" % (pname, "Os nodes tem monitor proprio, mas a porta do servico nao e testada."
+                                   if len(nodes) == len(p["members"]) else "Se um servidor cair, o F5 continua enviando trafego para ele."
+                                   + (" So parte dos membros tem monitor proprio." if own else "")))
         self.g.node(nid, "pool", "%s\n%s \u00b7 %d membro(s)" % (short(pname), p["lb"], len(p["members"])),
                     fields=fields, raw=p["raw"])
         if not p["members"]:
@@ -1352,9 +1835,18 @@ class Builder:
                 label += "\n" + m["node"]
             if m["state"]:
                 label += "\n(" + ", ".join(m["state"]) + ")"
-            self.g.node(mid, "member", label, fields=[["Endereco", m["addr"]], ["Porta", m["port"]],
-                                                      ["Node", m["node"]], ["Monitor proprio", m["monitor"] or "-"],
-                                                      ["Estado", ", ".join(m["state"]) or "habilitado"]])
+            st, when = self.cfg.pool_status.get((pname, m["name"])), self.cfg.ident.get("status_date") or "data nao informada"
+            real = "nao informado: 'habilitado' e so a configuracao, nao diz se o servidor responde"
+            if st:
+                real = "%s, coletado em %s%s" % (member_state(st["state"]), when, "\n" + st["reason"] if st["reason"] else "")
+                label += "\n%s em %s" % (member_state(st["state"]), when)
+            fields = [["Endereco", m["addr"]], ["Porta", m["port"]], ["Node", m["node"]],
+                      ["Monitor proprio", m["monitor"] if m["monitor"] != "nenhum" else "-"],
+                      ["Configuracao", ", ".join(m["state"]) or "habilitado"], ["Estado real (saude)", real]]
+            old = self.g.nodes.get(mid)
+            if old and old["info"]["fields"] != fields:  # mesmo endereco em pools com configuracao diferente
+                mid += "@" + pname
+            self.g.node(mid, "member", label, fields=fields)
             self.g.edge(nid, mid)
         return nid
 
@@ -1367,7 +1859,9 @@ class Builder:
     def target(self, kind, target, part, src, idx, member=""):
         """Cria o no de destino e retorna (id, descricao_para_csv)."""
         g = self.g
-        dynamic = target.startswith("$") or target.startswith("[")
+        dynamic = "$" in target or "[" in target
+        if kind == "rewrite":
+            return g.node("rw:%s:%d" % (src, idx), "rewrite", target, fields=[["O que faz", target]]), target.replace("\n", " ")
         if kind == "pool":
             if dynamic:
                 return g.node("dyn:%s:%d" % (src, idx), "dynamic", "pool dinamico\n%s" % target,
@@ -1394,13 +1888,13 @@ class Builder:
                 g.node(vid, "missing", "VS %s\n(nao encontrado)" % short(vname), fields=[["Referencia", vname]])
             return vid, "virtual " + vname
         if kind == "redirect":
-            return g.node("redir:%s:%d" % (src, idx), "redirect", "redirect\n%s" % target,
+            return g.node("redir:%s:%d" % (src, idx), "redirect", "FIM: redirect\n%s" % target,
                           fields=[["Location", target]]), "redirect " + target
         if kind == "respond":
-            return g.node("resp:%s:%d" % (src, idx), "redirect", "HTTP::respond %s" % target,
+            return g.node("resp:%s:%d" % (src, idx), "redirect", "FIM: responde %s" % target,
                           fields=[["Resposta", target]]), "respond " + target
         if kind == "reject":
-            return g.node("rej:%s:%d" % (src, idx), "reject", target, fields=[["Acao", target]]), target
+            return g.node("rej:%s:%d" % (src, idx), "reject", "FIM: %s" % target, fields=[["Acao", target], ["Efeito", "encerra a conexao ou a requisicao aqui"]]), target
         if kind == "waf":
             if not target or dynamic:
                 return g.node("waf:%s:%d" % (src, idx), "waf", "WAF (ASM)\n%s" % (target or "politica do VS"),
@@ -1411,7 +1905,7 @@ class Builder:
             return g.node("waf:" + wname, "waf", "WAF (ASM)\n%s%s" % (short(wname), "\n(%s)" % mode if ap else ""),
                           fields=[["Politica ASM/AWAF", wname], ["Modo", mode]], raw=ap.get("raw", "")), "WAF " + wname
         if kind == "waf-off":
-            return g.node("wafoff:%s:%d" % (src, idx), "reject", "WAF desabilitado",
+            return g.node("wafoff:%s:%d" % (src, idx), "wafon", "desabilita o WAF",
                           fields=[["Acao", "asm disable"]]), "WAF desabilitado"
         return g.node("other:%s:%d" % (src, idx), "dynamic", target, fields=[["Acao", target]]), target
 
@@ -1445,15 +1939,17 @@ class Builder:
                                ["Descricao", rule["description"] or "-"]])
                 g.edge(pid, rid, "#%s" % rule["ordinal"])
             event = policy_event(rule)
-            branch = {"cond": rid, "event": event, "label": "#%s" % rule["ordinal"], "targets": []}
+            branch = {"cond": rid, "say": cond_txt if conds else "", "name": rule["name"], "event": event, "label": "#%s" % rule["ordinal"], "targets": []}
             branches.append(branch)
             for ai, (kind, tgt) in enumerate(acts):
                 if kind == "other":
-                    continue
+                    kind = "rewrite"
                 tid, desc = self.target(kind, tgt, part, rid, ai)
-                branch["targets"].append([tid, {"waf": "asm enable", "waf-off": "asm disable"}.get(kind, kind)])
-                g.edge(rid, tid, {"waf": "asm enable", "waf-off": "asm disable"}.get(kind, kind),
-                       "virtual" if kind == "virtual" else "")
+                lab = EDGE_LABELS.get(kind, kind)
+                branch["targets"].append([tid, lab])
+                g.edge(rid, tid, lab, "virtual" if kind == "virtual" else "")
+                if kind == "rewrite":
+                    continue
                 self.flows.append(dict(row_base, mecanismo="%d. LTM policy" % order, objeto=pname, _event=event,
                                        evento="", condicao="%s: %s" % (rule["name"], cond_txt),
                                        acao=kind, destino=desc,
@@ -1476,7 +1972,7 @@ class Builder:
                 g.node(iid, "irule", "iRule %s\n(sistema)" % short(rname), fields=[["iRule", rname]])
                 tid, desc = self.target("redirect", url, part, rname, 0)
                 g.edge(iid, tid, "HTTP_REQUEST \u00b7 redirect")
-                branches.append({"cond": None, "line": 1, "targets": [[tid, "redirect"]]})
+                branches.append({"cond": None, "say": "", "line": 1, "targets": [[tid, "redirect"]]})
                 self.flows.append(dict(row_base, mecanismo="%d. iRule" % order, objeto=rname, evento="HTTP_REQUEST",
                                        condicao="-", acao="redirect", destino=desc, membros=""))
             elif base(rname).startswith("_sys_"):
@@ -1486,13 +1982,14 @@ class Builder:
                 self.alerts.append("iRule referenciada mas nao encontrada: %s" % rname)
             return iid
         if "findings" not in ir:
-            ir["findings"] = analyze_irule(ir["code"])
+            ir["blocks"] = irule_blocks(ir["code"])
+            ir["findings"] = [a for b in ir["blocks"] for a in b["acts"] if a["kind"][0] != "-"]
         findings = ir["findings"]
-        events = sorted(set(RE_EVENT.findall(ir["code"])))
+        events = sorted(set(b["event"] for b in ir["blocks"]))
         new = iid not in g.nodes
         g.node(iid, "irule", "iRule %s\n%s" % (short(rname), ", ".join(events) or "-"),
                fields=[["iRule", rname], ["Eventos", ", ".join(events) or "-"],
-                       ["Destinos detectados", str(len(findings))]], code=ir["code"], raw="")
+                       ["Destinos detectados", str(len([f for f in findings if f["kind"] != "rewrite"]))]], code=ir["code"], raw="")
         # data-groups com valores que sao pools (selecao dinamica)
         dg_pools = []
         for dname, dg in self.cfg.datagroups.items():
@@ -1509,8 +2006,8 @@ class Builder:
                 if key not in cond_ids:
                     cid = "ircond:%s:%d" % (rname, len(cond_ids))
                     cond_ids[key] = cid
-                    g.node(cid, "cond", "%s\n%s" % (f["event"], f["cond"]),
-                           fields=[["iRule", rname], ["Evento", f["event"]], ["Condicao", f["cond"]]],
+                    g.node(cid, "cond", "%s\n%s%s" % (f["event"], "" if f["say"].startswith("senao") else "se ", f["say"]),
+                           fields=[["iRule", rname], ["Evento", f["event"]], ["Condicao", f["say"]], ["No codigo", f["cond"]]],
                            code=ir["code"], lines=[])
                     g.edge(iid, cid)
                 src = cond_ids[key]
@@ -1518,28 +2015,26 @@ class Builder:
                 if f["line"] not in lines:
                     lines.append(f["line"])
             tid, desc = self.target(f["kind"], f["target"], part, "%s#%d" % (rname, idx), idx, f["member"])
-            branches.append({"cond": src if f["cond"] else None, "line": f["line"], "targets": [[tid, "%s \u00b7 L%d" % (
-                {"waf": "asm enable", "waf-off": "asm disable"}.get(f["kind"], f["kind"])
-                + (" membro " + f["member"] if f["member"] else ""), f["line"])]]})
-            kind_lab = {"waf": "asm enable", "waf-off": "asm disable"}.get(f["kind"], f["kind"])
+            kind_lab = EDGE_LABELS.get(f["kind"], f["kind"])
+            branches.append({"cond": src if f["cond"] else None, "say": f["say"], "line": f["line"], "targets": [[tid, "%s \u00b7 L%d" % (
+                kind_lab + (" membro " + f["member"] if f["member"] else ""), f["line"])]]})
             lab = "%s \u00b7 L%d" % (kind_lab, f["line"]) if f["cond"] else "%s \u00b7 %s \u00b7 L%d" % (f["event"], kind_lab, f["line"])
             g.edge(src, tid, lab, "virtual" if f["kind"] == "virtual" else "")
-            if g.nodes[tid]["type"] in ("redirect", "reject", "dynamic", "node"):
+            if g.nodes[tid]["type"] in ("redirect", "reject", "dynamic", "node", "rewrite", "wafon"):
                 g.nodes[tid]["info"].setdefault("code", ir["code"])
                 g.nodes[tid]["info"].setdefault("lines", [f["line"]])
-            dyn = f["target"].startswith("$") or f["target"].startswith("[")
-            if dyn and f["kind"] == "pool":
+            if f["kind"] == "pool" and re.search(r"[$\[]", f["target"]):
                 self.alerts.append("iRule com pool dinamico: %s (linha %d)" % (rname, f["line"]))
                 for dname, pools in dg_pools:
                     for pn in pools:
                         pid = self.pool_node(resolve(self.cfg.pools, pn, part))
                         g.edge(tid, pid, "via data-group %s" % short(dname))
                         self.flows.append(dict(row_base, mecanismo="%d. iRule" % order, objeto=rname, evento=f["event"],
-                                               condicao="%s (via data-group %s)" % (f["cond"] or "-", short(dname)),
+                                               condicao="%s (via data-group %s)" % (f["say"] or "-", short(dname)),
                                                acao="pool", destino=resolve(self.cfg.pools, pn, part), linha=f["line"],
                                                membros=self.members_str(resolve(self.cfg.pools, pn, part))))
             self.flows.append(dict(row_base, mecanismo="%d. iRule" % order, objeto=rname, evento=f["event"],
-                                   condicao=f["cond"] or "-", acao=f["kind"], destino=desc,
+                                   condicao=f["say"] or "-", _cond=f["cond"], acao="altera" if f["kind"] == "rewrite" else f["kind"], destino=desc,
                                    membros=self.members_str(desc) if f["kind"] == "pool" else "",
                                    linha=f["line"]))
         return iid
@@ -1583,65 +2078,240 @@ class Builder:
                 self.alerts.append("VS desabilitado: %s" % vname)
             g.nodes[vid]["info"] = {"fields": self.vs_fields(vname, v, up), "raw": v["raw"]}
         self.protect()
+        self.traffic_alerts()
         for vname, v in cfg.virtuals.items():
             g.nodes["vs:" + vname]["info"]["steps"] = self.steps(vname, v)
         self.order_flows()
+        for text, names in self.shared.items():
+            self.alerts.append("%s (VS: %s%s)" % (text, ", ".join(names[:3]), " +%d" % (len(names) - 3) if len(names) > 3 else ""))
         return self
 
+    def notice(self, vname, level, text):
+        """Alerta de um VS: aparece no VS e, agrupado, na lista geral."""
+        mine = self.g.nodes["vs:" + vname]["info"].setdefault("notices", [])
+        if [level, text] not in mine:
+            mine.append([level, text])
+            self.shared.setdefault(text, []).append(short(vname))
+
+    def traffic_alerts(self):
+        """Redirect para http, stream que nao cobre o VS, 403/404 virando redirect e event disable sem fechar a conexao."""
+        cfg = self.cfg
+        for vname, v in sorted(cfg.virtuals.items()):
+            types = self.profile_types(v)
+            finds, hosts = [], set(h.lower() for h in self.vs_up.get(vname, {}).get("fqdn", ()))
+            for p, _c in v["profiles"]:
+                src = (cfg.profiles.get(p) or {}).get("stream")
+                if src and src[0]:
+                    pairs = [(src[0], src[1])] if src[0][0].isalnum() else stream_pairs(src[0]) or [(src[0], src[1])]
+                    finds.append(("O perfil stream " + short(p), pairs))
+            jumps = []  # (de onde vem, URL, condicao)
+            for pname in v["policies"]:
+                for r in (cfg.policies.get(pname) or {"rules": []})["rules"]:
+                    text = " ".join(r["conditions"])
+                    if "http-host" in text:
+                        hosts |= set(x.strip().lower() for g_ in re.findall(r"\{([^}]*)\}", text) for x in g_.split("|") if "." in x)
+                    for kind, tgt in map(policy_action, r["actions"]):
+                        if kind == "redirect":
+                            jumps.append(("A regra '%s' da policy %s" % (r["name"], short(pname)), tgt, text if "http-status" in text else ""))
+            for rname in v["rules"]:
+                for b in (cfg.irules.get(rname) or {}).get("blocks", ()):
+                    for a in b["acts"]:
+                        where = "A iRule %s (linha %d)" % (short(rname), a["line"])
+                        if "HTTP::host" in a["cond"]:
+                            hosts |= set(h.lower() for h in re.findall(r"(?<![\w.-])[\w-]+(?:\.[\w-]+)+(?![\w.-])", a["cond"]) if not is_ip(h))
+                        if a["kind"] in ("redirect", "respond") and (a["kind"] == "redirect" or "->" in a["target"]):
+                            jumps.append((where, a["target"].split(" -> ")[-1], a["cond"] if "HTTP::status" in a["cond"] else ""))
+                        if a["target"].startswith("troca no conteudo"):
+                            finds.append((where, [tuple(l.split(" -> ", 1)) for l in a["target"].split("\n")[1:] if " -> " in l]))
+                    if "http" in types or "http2" in types:
+                        self.event_alerts(vname, rname, b)
+            for where, url, status in jumps:
+                if url.strip('"').lower().startswith("http://") and "client-ssl" in types:
+                    self.notice(vname, "media", "%s redireciona para http:// em um VS HTTPS: %s" % (where, url))
+                if re.search(r"\b40[34]\b", status):
+                    self.notice(vname, "media", "%s transforma erro 403/404 em redirect para %s. O usuario e os monitores deixam de ver o erro real." % (where, url))
+            for where, pairs in finds:
+                urls = [m for f, _r in pairs for m in [re.match(r"(?i)(?:https?:)?//([^/:\s]+)(:\d+)?|([\w-]+(?:\.[\w-]+)+)(:\d+)?", f)] if m]
+                if not urls:
+                    continue
+                if all((m.group(2) or m.group(4)) == ":80" for m in urls):
+                    self.notice(vname, "media", "%s so troca URLs com ':80'. Links sem a porta passam sem alteracao." % where)
+                names = set((m.group(1) or m.group(3)).lower() for m in urls)
+                if any(re.search(r"[$\[]", n) for n in names):
+                    continue  # host calculado na hora
+                if hosts and not names & hosts:
+                    self.notice(vname, "media", "%s troca URLs de %s, mas nenhum e host deste VS (%s)." % (
+                        where, ", ".join(sorted(names)[:3]), ", ".join(sorted(hosts)[:3])))
+                elif not hosts:
+                    self.notice(vname, "baixa", "%s troca URLs de %s. Nao foi possivel conferir com o host do VS: informe --fqdns ou --zone." % (
+                        where, ", ".join(sorted(names)[:3])))
+
+    def event_alerts(self, vname, rname, block):
+        for a in block["stops"]:
+            whole = a["target"] == "all"
+            closes = any(x["closes"] and a["path"][:len(x["path"])] == x["path"] for x in block["acts"])
+            if closes or (block["event"] not in ("HTTP_REQUEST", "HTTP_RESPONSE", "HTTP_REQUEST_DATA", "HTTP_RESPONSE_DATA")):
+                continue
+            again = any("event" == x["text"].split()[0] and "enable" in x["text"] for b in self.cfg.irules[rname]["blocks"] for x in b["acts"])
+            self.notice(vname, "media" if whole else "baixa",
+                        "A iRule %s (linha %d) usa '%s' sem fechar a conexao. O efeito continua nas proximas requisicoes do mesmo keep-alive: %s.%s" % (
+                            short(rname), a["line"], a["text"].rstrip(";"),
+                            "nenhuma iRule roda mais nelas" if whole else "o evento %s fica desligado nelas" % (a["target"] or block["event"]),
+                            " Ha 'event enable' na mesma iRule; confira se ele religa a tempo." if again else ""))
+
     # -- ordem de execucao ---------------------------------------------------
+    def balance_node(self, vname, v, chosen):
+        """Passo do balanceamento: persistencia, fallback e metodo de cada pool possivel."""
+        def persist(p):
+            pi = self.cfg.persist.get(p)
+            return "%s (%s)" % (short(p), pi["type"]) if pi and pi["type"] != base(p) else short(p)
+        main = ", ".join(persist(p) for p in v["persist"]) or "nenhuma"
+        fb = persist(full(v["fallback_persist"], part_of(vname))) if v["fallback_persist"] not in ("", "none") else "nenhum"
+        pools = [v["pool"]] * bool(v["pool"]) + [p for p in chosen if p != v["pool"]]
+        lbs = ["%s: %s" % (short(p), self.cfg.pools[p]["lb"]) for p in pools if p in self.cfg.pools]
+        nid = self.g.node("lb:" + vname, "balance", "Balanceamento", fields=[
+            ["Persistencia", main], ["Persistencia de fallback", fb], ["Default pool", v["pool"] or "nenhum"],
+            ["Metodo por pool", "\n".join(lbs) or "-"]])
+        same = set(x.split(": ")[-1] for x in lbs)
+        return nid, ["persistencia: " + main, "fallback: " + fb, "metodo: " + (same.pop() if len(same) == 1 else "varia por pool" if same else "-")]
+
+    def policy_covers(self, pname, kinds):
+        """True se toda requisicao sai da LTM policy com uma das acoes de kinds."""
+        pol = self.cfg.policies.get(pname)
+        if not pol:
+            return False
+        hits = [(any(k in kinds for k, _t in map(policy_action, r["actions"])), not r["conditions"]) for r in pol["rules"]
+                if policy_event(r) != "HTTP_RESPONSE"]
+        if pol["strategy"] == "all-match":
+            return any(h and always for h, always in hits)
+        if pol["strategy"] == "best-match":
+            return bool(hits) and all(h for h, _a in hits) and any(a for _h, a in hits)
+        for h, always in hits:
+            if not h or always:
+                return h
+        return False
+
+    def waf_step(self, vname, x_all):
+        """Um passo so de inspecao; varias politicas viram alternativas, cada uma com sua condicao."""
+        g, alts = self.g, {}
+        for x in x_all:
+            for b in x["branches"]:
+                for tid, _l in b["targets"]:
+                    if g.nodes[tid]["type"] == "waf":
+                        alts.setdefault(tid, []).append((b.get("cond") if b.get("say") else None, "%s: %s" % (x["title"], b["name"]) if b.get("name") else x["title"], b.get("say", "")))
+        if not alts:
+            return None
+        if len(alts) == 1:
+            (tid, ways), = alts.items()
+            name = tid[4:] if tid[4:].startswith("/") else ""
+            always = any(not c for c, _w, _s in ways)
+            return tid, short(name) or "politica do VS", asm_mode(self.cfg.asm_policies.get(name, {})) + ("" if always else "\nso se foi habilitado antes"), []
+        branches = []
+        for i, (tid, ways) in enumerate(alts.items()):
+            cid = ways[0][0]
+            if len(ways) > 1 or not cid:
+                txt = "\nOU ".join(dict.fromkeys(s_ or "sempre (%s)" % w for _c, w, s_ in ways))
+                cid = g.node("wafcond:%s:%d" % (vname, i), "cond", txt, fields=[["Habilitado por", "\n".join(w for _c, w, _s in ways)], ["Condicao", txt]])
+            branches.append({"cond": cid, "label": "alternativa %d" % (i + 1), "targets": [[tid, "inspeciona"]]})
+        nid = g.node("wafstep:" + vname, "waf", "WAF inspeciona", fields=[["Politicas possiveis", "\n".join(g.nodes[t]["label"].replace("\n", " ") for t in alts)]])
+        always = any(not c for ways in alts.values() for c, _w, _s in ways)
+        return nid, "%d politicas alternativas" % len(alts), "cada requisicao passa por uma so" + ("" if always else "\nsem condicao atendida, passa sem WAF"), branches
+
     def steps(self, vname, v):
         """Passos de uma conexao neste VS, na ordem em que o BIG-IP os executa."""
         g, cfg, raw = self.g, self.cfg, []
+        info = g.nodes["vs:" + vname]["info"]
 
         def add(rank, sub_, event, nid, title, note="", branches=(), **key):
             raw.append(dict(key, rank=(rank,) + sub_, event=event, node=nid, title=title, note=note, branches=list(branches)))
 
-        for i, a in enumerate(g.nodes["vs:" + vname]["info"]["protection"]["afm"]):
-            add(AFM_RANK, (0, 0, i), "AFM " + a["ctx"], a["id"], g.nodes[a["id"]]["label"].split("\n")[0], "" if a["enforced"] else "staged: so registra")
+        # em cada contexto (global, route domain, VS) a reputacao de IP vem antes das regras do AFM
+        ctx_n = lambda ctx: 0 if ctx == "global" else 2 if ctx == "virtual server" else 1
+        for ctx, nid in info.pop("ipi"):
+            add(AFM_RANK, (ctx_n(ctx), 0, 0), "IP Intelligence " + ctx, nid, g.nodes[nid]["label"].split("\n")[1], "reputacao do IP de origem")
+        for i, a in enumerate(info["protection"]["afm"]):
+            add(AFM_RANK, (ctx_n(a["ctx"]), 1, i), "AFM " + a["ctx"], a["id"], g.nodes[a["id"]]["label"].split("\n")[0], "" if a["enforced"] else "staged: so registra")
+        for side, rank, title in (("client-ssl", 41, "TLS com o cliente"), ("server-ssl", 76, "TLS com o servidor")):
+            nid = self.tls_node(vname, v, side)
+            if nid:
+                add(rank, (2, 0, 0), title, nid, g.nodes[nid]["label"].replace("\n", " "), "o F5 abre o trafego aqui" if rank == 41 else "o F5 cifra de novo ate o servidor")
         for i, pname in enumerate(v["policies"]):
             br = self.branches.get(("policy", pname), [])
-            for ev in sorted(set(b["event"] for b in br), key=EVENT_RANK.get) or ["HTTP_REQUEST"]:
+            evs = sorted(set(b["event"] for b in br), key=EVENT_RANK.get) or ["HTTP_REQUEST"]
+            for ev in evs:
                 add(EVENT_RANK[ev], (0, 0, i), ev, "pol:" + pname, "LTM policy " + short(pname),
-                    cfg.policies.get(pname, {}).get("strategy", ""), [b for b in br if b["event"] == ev], policy=pname)
+                    cfg.policies.get(pname, {}).get("strategy", ""), [b for b in br if b["event"] == ev], policy=pname,
+                    ends_all=len(evs) == 1 and self.policy_covers(pname, ENDS), done=self.policy_covers(pname, ENDS + CHOOSES), halts=False)
         for i, rname in enumerate(v["rules"]):
             ir, br = cfg.irules.get(rname), self.branches.get(("irule", rname), [])
             if not ir:
                 known = base(rname) == "_sys_https_redirect"
                 add(EVENT_RANK["HTTP_REQUEST"] if known else UNKNOWN_RANK, (1, 500, i), "HTTP_REQUEST" if known else "evento desconhecido",
                     "irule:" + rname, "iRule " + short(rname), "iRule de sistema" if base(rname).startswith("_sys_") else "nao encontrada",
-                    br, irule=rname, first=0, last=1)
+                    br, irule=rname, first=0, last=1, ends_all=known, done=known, halts=not known)
                 continue
-            for b in irule_blocks(ir["code"]):
+            for b in ir["blocks"]:
                 if b["event"] == "RULE_INIT":  # roda ao carregar a configuracao, nao por conexao
                     continue
                 mine = [x for x in br if b["first"] <= x["line"] <= b["last"]]
                 notes = ["priority %d" % b["priority"]] if b["priority"] != 500 else []
                 if not mine:
-                    notes.append(", ".join(b["effects"][:2]) or "sem destino detectado")
-                if b["stops"]:
-                    notes.append("event disable: pode encerrar aqui")
+                    notes.append(describe(b))
+                notes += list(dict.fromkeys(("event disable all%s: nenhum evento roda mais nesta conexao" if a["target"] == "all" else
+                                             "event disable%%s: %s nao roda mais nesta conexao" % (a["target"] or "este evento"))
+                                            % (" (em parte dos casos)" if a["cond"] else "") for a in b["stops"]))
                 if b["event"] not in EVENT_RANK:
                     notes.append("posicao nao determinada")
                 add(EVENT_RANK.get(b["event"], UNKNOWN_RANK), (1, b["priority"], i), b["event"], "irule:" + rname,
-                    "iRule " + short(rname), "\n".join(notes), mine, irule=rname, first=b["first"], last=b["last"])
-        cover = self.waf_of(vname, v)[0]
-        for i, p in enumerate(sorted(set(p for p, _c in cover if p))):
-            always = any(q == p and not c for q, c in cover)
-            add(WAF_RANK, (0, 0, i), "WAF inspeciona", "waf:" + p, short(p), asm_mode(cfg.asm_policies.get(p, {}))
-                + ("" if always else "\nso se foi ligado antes"))
-        if v["pool"]:
-            chooses = any(g.nodes[t]["type"] in ("pool", "node", "vs", "dynamic") for x in raw for b in x["branches"] for t, _l in b["targets"])
-            add(POOL_RANK, (0, 0, 0), "Escolha do pool", "pool:" + v["pool"], "default pool " + short(v["pool"]),
-                "so se nada acima escolheu destino" if chooses else "", default=True)
+                    "iRule " + short(rname), "\n".join(notes), mine, irule=rname, first=b["first"], last=b["last"],
+                    ends_all=covers(b["tree"], ENDS)[0], done=covers(b["tree"], ENDS + CHOOSES)[0], halts=bool(b["stops"]))
+        waf = self.waf_step(vname, raw)
+        if waf:
+            add(WAF_RANK, (0, 0, 0), "WAF inspeciona", *waf, waf=True)
+        chosen = list(dict.fromkeys(t for x in raw for b in x["branches"] for t, _l in b["targets"] if g.nodes[t]["type"] in ("pool", "node", "vs", "dynamic")))
+        chosen_pools = [t[5:] for t in chosen if t.startswith("pool:")]
+        if v["pool"] or chosen_pools:
+            nid, notes = self.balance_node(vname, v, chosen_pools)
+            sure, before = None, sorted((x for x in raw if x["rank"][0] < POOL_RANK), key=lambda x: x["rank"])
+            is_http = bool(self.profile_types(v) & {"http", "http2"})
+            for x in before:  # um passo que sai sem escolher e desliga eventos impede de concluir pelos seguintes
+                if x.get("done") and (is_http or not x["event"].startswith("HTTP")):
+                    sure = x
+                    break
+                if x.get("halts"):
+                    break
+            if not v["pool"]:
+                notes.append("sem default pool: so segue quem recebeu um pool acima")
+            elif sure:
+                notes.append("default pool nao e usado: todos os caminhos ja escolhem destino ou encerram")
+                self.notice(vname, "baixa", "O default pool %s nao e usado: em %s, todos os caminhos ja escolhem destino ou encerram a requisicao." % (short(v["pool"]), sure["title"]))
+            elif chosen:
+                notes.append("default pool so se nada acima escolheu destino")
+            add(POOL_RANK, (0, 0, 0), "Balanceamento", nid, "default pool " + short(v["pool"]) if v["pool"] else "pool escolhido acima", "\n".join(notes),
+                [{"cond": None, "targets": [["pool:" + v["pool"], "default pool" + (" (nao usado)" if sure else "")]]}] if v["pool"] else [], default=True)
 
         out = []
-        for n, x in enumerate(sorted(raw, key=lambda x: x["rank"]), 1):
-            label = wrap("%d. %s\n%s%s" % (n, x["event"], x["title"], "\n(%s)" % x["note"].replace("\n", ")\n(") if x["note"] else ""), 34, 7)
+        ordered = sorted(raw, key=lambda x: x["rank"])
+        waf_n = next((n for n, x in enumerate(ordered, 1) if x.get("waf")), 0)
+
+        def show(t, lab):
+            """Destino de um ramo: 'habilita WAF' nao e o fim, a inspecao vem no passo do WAF."""
+            node = g.nodes[t]
+            if node["type"] != "waf":
+                return [t, lab]
+            text = wrap("habilita WAF\n%s\n(inspecao no passo %d)" % (short(t[4:]) if t[4:].startswith("/") else "politica do VS", waf_n))
+            w, h = node_size(text, "wafon")
+            return [t, lab.replace("habilita WAF", "").strip(" \u00b7"), {"label": text, "w": w, "h": h, "type": "wafon"}]
+        for n, x in enumerate(ordered, 1):
+            label = wrap("%d. %s\n%s%s" % (n, x["event"], x["title"], "\n(%s)" % x["note"].replace("\n", ")\n(") if x["note"] else ""), 34, 12)
             typ = g.nodes[x["node"]]["type"]
+            ends = any(g.nodes[t]["type"] in ("redirect", "reject") for b in x["branches"] for t, _l in b["targets"])
             w, h = node_size(label, typ)
             out.append({"n": n, "event": x["event"], "node": x["node"], "type": typ, "title": x["title"], "note": x["note"].replace("\n", "; "),
                         "label": label, "w": w, "h": h,
-                        "branches": [{k: b.get(k) for k in ("cond", "label", "targets")} for b in x["branches"]]})
+                        "ends": "" if not ends else "all" if x.get("ends_all") else "some",
+                        "branches": [{"cond": b.get("cond"), "label": b.get("label"),
+                                      "targets": [show(*t) if not x.get("waf") else t for t in b["targets"]]} for b in x["branches"]]})
             for row in self.flows:
                 if row["virtual_server"] != vname:
                     continue
@@ -1667,6 +2337,11 @@ class Builder:
         self.flows.sort(key=lambda f: (f["virtual_server"], f.get("_step") or 999))
 
     # -- protecao ------------------------------------------------------------
+    def profile_types(self, v):
+        cfg = self.cfg
+        return {(cfg.profiles[p]["type"] if p in cfg.profiles else cfg.sec_profiles.get(p) or BUILTIN_PROFILES.get(base(p), base(p)))
+                for p, _c in v["profiles"]}
+
     def fw_side(self, side):
         """Origem/destino de uma regra AFM em texto; '' = qualquer."""
         names = {"addresses": "", "ports": "porta ", "vlans": "VLAN ", "geo": "geo ", "fqdns": "", "zones": "zona "}
@@ -1682,6 +2357,27 @@ class Builder:
             else:
                 parts.append(names.get(key, key + " ") + ", ".join(short(v) if key == "vlans" else v for v in values))
         return "; ".join(parts)
+
+    def ipi_node(self, pname):
+        p = self.cfg.ip_intel.get(pname) or {"action": "", "cats": [], "raw": ""}
+        return self.g.node("ipi:" + pname, "ipi", "IP Intelligence\n%s" % short(pname), fields=[
+            ["Politica", pname], ["Acao padrao", p["action"] or "nao consta na configuracao lida"],
+            ["Categorias", "\n".join(p["cats"]) or "-"]], raw=p["raw"])
+
+    def tls_node(self, vname, v, side):
+        """No do TLS com o cliente ou com o servidor; None se o VS nao tem o perfil."""
+        mine = []
+        for p, _c in v["profiles"]:
+            pi = self.cfg.profiles.get(p)
+            if (pi["type"] if pi else BUILTIN_PROFILES.get(base(p))) == side:
+                mine.append((p, pi or {"certs": [], "parent": "", "raw": ""}))
+        if not mine:
+            return None
+        fields = []
+        for p, pi in mine:
+            fields += [["Perfil", p], ["Certificados", "\n".join(pi["certs"]) or "-"], ["Herda de", pi["parent"] or "-"]]
+        return self.g.node("tls:%s:%s" % (side, vname), "tls", "%s\n%s" % (side, ", ".join(short(p) for p, _i in mine)), fields=fields,
+                           raw="\n".join(pi["raw"] for _p, pi in mine if pi["raw"]))
 
     def afm_node(self, pname):
         """No da politica AFM; os detalhes trazem as regras em ordem."""
@@ -1764,8 +2460,7 @@ class Builder:
             high = "alta" if direct or exposure.startswith("via NAT") else "media"
             layers, gaps = [], []
 
-            types = {(cfg.profiles[p]["type"] if p in cfg.profiles else cfg.sec_profiles.get(p)
-                      or BUILTIN_PROFILES.get(base(p), base(p))) for p, _c in v["profiles"]}
+            types = self.profile_types(v)
             is_http = bool(types & {"http", "http2"})
             tls_in = "client-ssl" in types
             to_https = any(base(r) == "_sys_https_redirect" for r in v["rules"]) or any(
@@ -1825,7 +2520,7 @@ class Builder:
             ctxs = [("global", cfg.fw_global), ("route domain " + rd, rdc),
                     ("virtual server", {"enforced": v["fw_enforced"], "staged": v["fw_staged"], "ipi": v["ipi"]})]
             by_ip = [f for f in flows if f["acao"] == "reject" and "iRule" in f["mecanismo"]
-                     and re.search(r"IP::(remote|client)_addr", f["condicao"])]
+                     and re.search(r"IP::(remote|client)_addr", f.get("_cond", ""))]
             also = " A iRule %s descarta parte do trafego por IP de origem, mas nao substitui a politica." % (
                 ", ".join(sorted(set(short(f["objeto"]) for f in by_ip)))) if by_ip else ""
             afm = []
@@ -1837,22 +2532,29 @@ class Builder:
                         g.edge(vid, nid, "AFM %s%s" % ({"virtual server": "do VS"}.get(ctx, ctx), "" if key == "enforced" else " (staged)"), "afm" if key == "enforced" else "staged")
                         afm.append({"id": nid, "ctx": ctx, "state": state, "enforced": key == "enforced", "policy": pname})
             active = [a for a in afm if a["enforced"] and a["policy"] in cfg.fw_policies]
-            unseen = "" if cfg.route_domains else " (contextos global e route domain nao verificados: bigip_base.conf nao foi lido)"
+            missing_ctx = ([] if cfg.has_global or cfg.has_base else ["global"]) + ([] if rd in cfg.route_domains else ["route domain " + rd])
+            unseen = " (nao verificado: %s; %s)" % (" e ".join(missing_ctx), "o objeto nao consta na configuracao lida" if cfg.has_base
+                                                    else "bigip_base.conf nao foi lido") if missing_ctx else ""
+            no_afm = cfg.provision.get("afm") == "none"
             if not active:
                 broken = [a for a in afm if a["enforced"]]
                 if broken:
                     why = "a politica %s nao esta na configuracao lida" % ", ".join(short(a["policy"]) for a in broken)
                 elif afm:
                     why = "politica so em staged"
-                elif cfg.provision.get("afm") == "none":
+                elif no_afm:
                     why = "modulo AFM nao provisionado"
                 else:
-                    why = "nenhuma politica"
-                layers.append(["Firewall (AFM)", "parcial" if afm else "falta", why + unseen])
+                    why = "nenhuma politica no VS" + ("" if missing_ctx else ", no route domain %s nem no contexto global" % rd)
+                unsure = bool(missing_ctx) and not no_afm and not afm
+                layers.append(["Firewall (AFM)", "parcial" if afm else "verificar" if unsure else "falta", why + ("" if no_afm else unseen)])
                 gaps.append(["alta" if direct else "media",
                              "Nao foi possivel conferir o AFM: %s." % why if broken
                              else "Politica AFM em staged: registra, mas nao bloqueia nada." if afm
-                             else "Sem politica AFM: nenhuma regra de firewall do F5 se aplica a este VS%s.%s" % (unseen, also)])
+                             else "Nao ha politica AFM no VS, mas nao foi possivel verificar o contexto %s: nao da para afirmar que nenhuma regra se aplica.%s"
+                             % (" nem o ".join(missing_ctx), also) if unsure
+                             else "Sem politica AFM: nenhuma regra de firewall do F5 se aplica a este VS (%s).%s" % (
+                                 "modulo AFM nao provisionado" if no_afm else "verificados os contextos global, route domain %s e VS" % rd, also)])
             else:
                 st, closed = "ok", False
                 for a in active:
@@ -1886,7 +2588,8 @@ class Builder:
 
             # demais camadas
             ipi = [c.get("ipi") for _x, c in ctxs if c.get("ipi")]
-            layers.append(["Reputacao de IP", "ok" if ipi else "falta", ", ".join(short(p) for p in ipi) or "nenhuma politica IP Intelligence"])
+            layers.append(["Reputacao de IP", "ok" if ipi else "verificar" if missing_ctx else "falta",
+                           ", ".join(short(p) for p in ipi) or "nenhuma politica IP Intelligence" + (" no VS" + unseen if missing_ctx else "")])
             for kind, title in (("dos", "Protecao DoS"), ("bot", "Defesa contra bots")):
                 have = [short(p) for p, _c in v["profiles"] if cfg.sec_profiles.get(p) == kind
                         or base(p) == {"dos": "dos", "bot": "bot-defense"}[kind]]
@@ -1929,6 +2632,9 @@ class Builder:
 
             gaps.sort(key=lambda x: ("alta", "media", "baixa").index(x[0]))
             g.nodes[vid]["info"]["protection"] = {"layers": layers, "gaps": gaps, "afm": afm}
+            g.nodes[vid]["info"]["ipi"] = [[ctx, self.ipi_node(c["ipi"])] for ctx, c in ctxs if c.get("ipi")]
+            for ctx, nid in g.nodes[vid]["info"]["ipi"]:
+                g.edge(vid, nid, "IP Intelligence %s" % ctx, "afm")
         if unknown:
             self.alerts.append("Modo de bloqueio desconhecido em %d politica(s) WAF: %s. Use o qkview completo ou gere o waf.json "
                                "no F5 (README, secao 3.1)." % (len(unknown), ", ".join(sorted(short(p) for p in unknown))))
@@ -2009,7 +2715,7 @@ class Builder:
             u = up(vname)
             if u["nat"]:
                 u["exposure"] = "via NAT (%s)" % ", ".join(sorted(u.get("devices", ())))
-            elif is_public(v["ip"]):
+            elif is_public(v["ip"]) or cfg.anon and any(ipaddress.ip_address(strip_rd(v["ip"])) in n for n in ANON_NETS if is_ip(v["ip"]) and ":" not in v["ip"]):
                 u["exposure"] = "IP publico direto"
                 g.node("internet", "internet", "Internet", fields=[["Exposicao", "VS com IP publico, sem NAT na frente"]])
                 g.edge("internet", "vs:" + vname, "IP publico direto", "up")
@@ -2053,22 +2759,16 @@ class Builder:
 # Saidas
 # ---------------------------------------------------------------------------
 
-CDN_LIBS = [
-    ("cytoscape.min.js", "https://unpkg.com/cytoscape@3.28.1/dist/cytoscape.min.js"),
-    ("dagre.min.js", "https://unpkg.com/dagre@0.8.5/dist/dagre.min.js"),
-    ("cytoscape-dagre.js", "https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js"),
-]
+LIBS = ("cytoscape.min.js", "dagre.min.js", "cytoscape-dagre.js")
 
 
 def libs_html(libs_dir=None):
-    """Tags <script>: via CDN ou embutidas a partir de um diretorio local."""
-    if not libs_dir:
-        return "\n".join('<script src="%s"></script>' % url for _f, url in CDN_LIBS)
-    parts = []
-    for fname, url in CDN_LIBS:
-        f = Path(libs_dir) / fname
+    """Bibliotecas JS embutidas no HTML, da pasta libs/ que acompanha o script (ou de --libs)."""
+    where, parts = Path(libs_dir) if libs_dir else Path(__file__).resolve().parent / "libs", []
+    for fname in LIBS:
+        f = where / fname
         if not f.exists():
-            sys.exit("--libs: arquivo %s nao encontrado (baixe de %s)" % (f, url))
+            sys.exit("biblioteca %s nao encontrada em %s. Mantenha a pasta libs/ do repositorio ao lado do f5flow.py ou use --libs DIR." % (fname, where))
         parts.append("<script>%s</script>" % f.read_text(encoding="utf-8").replace("</script", "<\\/script"))
     return "\n".join(parts)
 
@@ -2107,6 +2807,14 @@ h1{font-size:15px;margin:0 0 4px}
 #det ul.gaps li{padding:5px 0;border-bottom:1px solid #eee}
 #det table.rules td:first-child{white-space:normal;width:auto;color:inherit}
 #det tr.off{opacity:.5;text-decoration:line-through}
+#ident{margin:0 0 6px}
+#ident b{word-break:break-all}
+#cmp{position:absolute;inset:0;overflow:auto;background:#fff;padding:16px 20px;display:none;z-index:5}
+#cmp.on{display:block}
+#cmp h2{font-size:16px}#cmp h3{font-size:14px;margin:20px 0 6px}
+#cmp table{border-collapse:collapse;width:100%;font-size:12px;margin:6px 0}
+#cmp td,#cmp th{border:1px solid #e5e7eb;padding:5px 7px;vertical-align:top;text-align:left;word-break:break-word}
+#cmp table.dif td{width:50%;font:11.5px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap}
 .vs.off .n{color:#999;text-decoration:line-through}
 #alerts{border-top:1px solid #eee;max-height:32%;overflow:auto;padding:8px 12px;font-size:12px}
 #alerts ul{margin:0;padding-left:16px}
@@ -2137,6 +2845,7 @@ a{color:#1a73e8}
 <aside id="side">
   <header>
     <h1>__TITLE__</h1>
+    <div class="meta" id="ident"></div>
     <div class="meta" id="meta"></div>
     <input id="search" placeholder="Filtrar por nome, IP, FQDN ou NAT">
     <div class="opts">
@@ -2153,8 +2862,10 @@ a{color:#1a73e8}
     <button id="btnAll" title="Mostra todos os virtual servers de uma vez">Ver todos</button>
     <button id="btnFit">Ajustar</button>
     <button id="btnPng">Exportar PNG</button>
+    <button id="btnCmp" style="display:none">Comparar equipamentos</button>
   </div>
   <div id="cy"></div>
+  <div id="cmp"></div>
   <div id="empty">Selecione um virtual server a esquerda</div>
   <div id="legend"></div>
 </main>
@@ -2189,6 +2900,11 @@ a{color:#1a73e8}
     waf: ['Politica WAF', '#fde7e7', '#c62828', 'round-pentagon'],
     redirect: ['Redirect / resposta', '#fdecef', '#d81b60', 'round-tag'],
     reject: ['Reject / drop', '#fbe9e7', '#b71c1c', 'round-octagon'],
+    tls: ['TLS', '#e8eaf6', '#3949ab', 'round-rectangle'],
+    ipi: ['Reputacao de IP', '#e0f2f1', '#00695c', 'round-hexagon'],
+    wafon: ['Liga / desliga WAF', '#fff5f5', '#e57373', 'round-rectangle'],
+    rewrite: ['Altera a mensagem', '#fff8e1', '#ff8f00', 'round-rectangle'],
+    balance: ['Balanceamento', '#d7f0d9', '#1b5e20', 'round-rectangle'],
     dynamic: ['Destino dinamico', '#f5f5f5', '#757575', 'round-rectangle'],
     missing: ['Nao encontrado', '#fafafa', '#9e9e9e', 'round-rectangle']
   };
@@ -2204,7 +2920,7 @@ a{color:#1a73e8}
     {selector: 'edge', style: {
       'curve-style': 'bezier', 'target-arrow-shape': 'triangle', 'width': 1.4,
       'line-color': '#9aa4ae', 'target-arrow-color': '#9aa4ae', 'label': 'data(label)',
-      'font-size': 9.5, 'color': '#333', 'text-background-color': '#fff',
+      'text-wrap': 'wrap', 'font-size': 9.5, 'color': '#333', 'text-background-color': '#fff',
       'text-background-opacity': 0.92, 'text-background-padding': 2}},
     {selector: 'edge[kind = "default"]', style: {'line-style': 'dashed', 'line-color': '#2e7d32', 'target-arrow-color': '#2e7d32'}},
     {selector: 'edge[kind = "virtual"]', style: {'line-color': '#8e24aa', 'target-arrow-color': '#8e24aa'}},
@@ -2266,7 +2982,7 @@ a{color:#1a73e8}
         if (m.type === 'member' && o.members && !again) t.kids.push(Object.assign(mk(e.target), {elabel: ''}));
         if (t.type === 'dynamic' && m.type === 'pool') t.kids.push(target(e.target, e.label));
       }
-      if (again && t.type === 'pool' && o.members) t.label += '\\n(membros ja mostrados)', t.h += 14;
+      if (again && t.type === 'pool' && o.members) t.label += '\n(membros ja mostrados)', t.h += 14, t.w = Math.max(t.w, 170);
       return t;
     };
     const vs = mk(id);
@@ -2279,18 +2995,21 @@ a{color:#1a73e8}
           if (!conds.has(b.cond)) { conds.set(b.cond, Object.assign(mk(b.cond), {elabel: b.label || ''})); st.kids.push(conds.get(b.cond)); }
           parent = conds.get(b.cond);
         }
-        b.targets.forEach(t => parent.kids.push(target(t[0], t[1])));
+        b.targets.forEach(t => parent.kids.push(t[2] ? mk(t[0], Object.assign({elabel: t[1]}, t[2])) : target(t[0], t[1])));
       });
-      if (s.type === 'pool' && o.members) st.kids = target(s.node, '').kids;
+      st.ends = s.ends;
       return st;
     });
     return {vs: vs, steps: steps};
   }
 
+  // o que segue pela seta principal depois de um passo com ramos que encerram
+  const SEQ = {'': '', some: 'so segue quem nao\ncaiu em FIM', all: 'requisicao encerrada: so as\niRules restantes ainda rodam'};
+
   function renderFlow(id, o) {
     const t = flowTree(id, o), lr = o.dir === 'LR', els = [], colW = [];
     const deep = n => lr ? n.w : n.h, side = n => lr ? n.h : n.w;  // eixo da profundidade / eixo do empilhamento
-    const GAP = 16, STEP = 46, COL = lr ? 95 : 60;
+    const GAP = 16, STEP = 62, COL = lr ? 95 : 60;
     const measure = (n, d) => { colW[d] = Math.max(colW[d] || 0, deep(n)); n.kids.forEach(c => measure(c, d + 1)); };
     t.steps.forEach(s => measure(s, 0));
     const colX = []; let x = 0;
@@ -2310,8 +3029,8 @@ a{color:#1a73e8}
     let y = 0, y0 = 0, prev = null;
     t.steps.forEach((s, i) => {
       const r = place(s, 0, y, true);
-      if (i) edge(prev, s.id, '', 'seq'); else y0 = r.c;
-      prev = s.id;
+      if (i) edge(prev.id, s.id, SEQ[prev.ends], 'seq'); else y0 = r.c;
+      prev = s;
       y = r.end + STEP;
     });
     let vx = t.steps.length ? -(COL + deep(t.vs) / 2) : 0;
@@ -2400,9 +3119,11 @@ a{color:#1a73e8}
   function stepsHtml(steps) {
     if (!steps.length) return '';
     return '<h3>Ordem de execucao</h3><ol class="steps">' + steps.map(s => '<li><b>' + esc(s.event) + '</b> \u00b7 ' + esc(s.title) +
-      (s.note ? ' <span class="meta">(' + esc(s.note) + ')</span>' : '') + '</li>').join('') + '</ol>' +
+      (s.note ? ' <span class="meta">(' + esc(s.note) + ')</span>' : '') +
+      (s.ends ? ' ' + tag('falta', s.ends === 'all' ? 'FIM para todas as requisicoes' : 'FIM em parte dos casos') : '') + '</li>').join('') + '</ol>' +
       '<p class="meta">No mesmo evento, a LTM policy roda antes das iRules. Entre iRules, roda primeiro a de menor priority (padrao 500) e, no empate, ' +
       'a que vem antes no VS. Um redirect nao impede as iRules seguintes de rodar, a menos que haja event disable. ' +
+      'FIM marca o ramo que encerra a requisicao; sem event disable, as iRules seguintes ainda podem rodar. ' +
       'Se mais de uma regra escolher pool, vale a ultima.</p>';
   }
 
@@ -2425,6 +3146,8 @@ a{color:#1a73e8}
     const info = n.info || {};
     let h = '<h2>' + esc(n.label.replace(/\n/g, ' \u00b7 ')) + '</h2><div class="meta">' + esc((TYPES[n.type] || [n.type])[0]) + '</div>';
     if (info.steps) h += stepsHtml(info.steps);
+    if (info.notices && info.notices.length) h += '<h3>Alertas deste VS (' + info.notices.length + ')</h3><ul class="gaps">' +
+      info.notices.map(g => '<li>' + tag(g[0], g[0]) + esc(g[1]) + '</li>').join('') + '</ul>';
     if (info.protection) h += protectionHtml(info.protection);
     if (info.fields && info.fields.length) {
       h += '<table>' + info.fields.map(f => '<tr><td>' + esc(f[0]) + '</td><td>' + esc(f[1]).replace(/\n/g, '<br>') + '</td></tr>').join('') + '</table>';
@@ -2469,13 +3192,61 @@ a{color:#1a73e8}
     showAll();
   };
   $('#btnFit').onclick = () => cy.fit(undefined, 30);
+  const m = DATA.meta;
+  const fileName = s => s.normalize('NFD').replace(/[^\w.-]+/g, '_');
   $('#btnPng').onclick = () => {
-    const a = document.createElement('a');
-    a.href = cy.png({full: true, scale: 2, bg: '#ffffff'});
     const nm = current === '__all__' ? 'todos' : (N.get(current) ? N.get(current).label.split('\n')[0] : 'fluxo');
-    a.download = nm.replace(/[^\w.-]+/g, '_') + '.png';
-    a.click();
+    const img = new Image();
+    img.onload = () => {  // cabecalho com a identificacao do equipamento acima do desenho
+      const lines = [nm].concat(m.ident.map(f => f[0] + ': ' + f[1])), c = document.createElement('canvas'), x = c.getContext('2d');
+      const font = i => (i ? '22px' : 'bold 28px') + ' system-ui, Segoe UI, sans-serif';
+      const wide = lines.map((l, i) => { x.font = font(i); return x.measureText(l).width; });
+      const top = 40 + lines.length * 32;
+      c.width = Math.max(img.width, Math.max.apply(null, wide) + 60);
+      c.height = img.height + top;
+      x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+      x.fillStyle = '#1f2328';
+      lines.forEach((l, i) => { x.font = font(i); x.fillText(l, 30, 44 + i * 32); });
+      x.drawImage(img, 0, top);
+      const a = document.createElement('a');
+      a.href = c.toDataURL('image/png');
+      a.download = fileName([m.file, nm].join('_')) + '.png';
+      a.click();
+    };
+    img.src = cy.png({full: true, scale: 2, bg: '#ffffff', maxWidth: 12000, maxHeight: 12000});
   };
+
+  function compareHtml(c) {
+    const list = a => a.length ? esc(a.join('\n')).replace(/\n/g, '<br>') : '<span class="meta">nenhum</span>';
+    const two = (l, r) => '<table class="dif"><tr><td>' + (esc(l) || '-') + '</td><td>' + (esc(r) || '-') + '</td></tr></table>';
+    const item = d => c.details
+      ? '<details><summary>' + esc(d.name) + ' <span class="meta">(' + (d.a.length + d.b.length ? (d.a.length + d.b.length) + ' linha(s) diferente(s)' : '') +
+        (d.ip.length ? (d.a.length + d.b.length ? ' e ' : '') + d.ip.length + ' so no IP' : '') + ')</span></summary>' +
+        (d.a.length + d.b.length ? two(d.a.join('\n'), d.b.join('\n')) : '') +
+        (d.ip.length ? '<div class="meta">Diferencas so de IP, que podem ser esperadas:</div>' + two(d.ip.map(x => x[0]).join('\n'), d.ip.map(x => x[1]).join('\n')) : '') + '</details>'
+      : '<div>' + esc(d.name) + '</div>';
+    let h = '<h2>Comparacao entre os equipamentos</h2><table><tr><th>A (mapa desta pagina)</th><th>B</th></tr><tr><td>' +
+      c.idents.map(i => i.map(f => esc(f[0] + ': ' + f[1])).join('<br>')).join('</td><td>') + '</td></tr></table>' +
+      '<p class="meta">Datas de criacao e alteracao sao ignoradas. Senhas e chaves aparecem mascaradas e nao sao comparadas.</p>' +
+      '<table><tr><th>Objeto</th><th>So em A</th><th>So em B</th><th>Diferentes</th><th>Diferentes so no IP</th><th>Iguais</th></tr>' +
+      c.groups.map(g => '<tr><td>' + esc(g.title) + '</td><td>' + [g.onlyA.length, g.onlyB.length, g.diff.length, g.ip.length, g.same].join('</td><td>') + '</td></tr>').join('') + '</table>';
+    c.groups.forEach(g => {
+      if (!(g.onlyA.length + g.onlyB.length + g.diff.length + g.ip.length)) return;
+      h += '<h3>' + esc(g.title) + '</h3>';
+      if (g.onlyA.length + g.onlyB.length) h += '<table><tr><th>So em A</th><th>So em B</th></tr><tr><td>' + list(g.onlyA) + '</td><td>' + list(g.onlyB) + '</td></tr></table>';
+      if (g.diff.length) h += '<b>Diferentes</b>' + g.diff.map(item).join('');
+      if (g.ip.length) h += '<p><b>Diferentes so no IP</b> <span class="meta">(podem ser esperadas)</span></p>' + g.ip.map(item).join('');
+    });
+    return h;
+  }
+  if (DATA.compare) {
+    const show = on => { $('#cmp').classList.toggle('on', on); $('#btnCmp').textContent = on ? 'Voltar ao fluxo' : 'Comparar equipamentos'; };
+    $('#cmp').innerHTML = compareHtml(DATA.compare);
+    $('#btnCmp').style.display = '';
+    $('#btnCmp').onclick = () => show(!$('#cmp').classList.contains('on'));
+    ['#list', '#btnAll', '#btnFit', '#btnPng'].forEach(s => $(s).addEventListener('click', () => show(false)));
+    show(true);
+  }
   cy.on('tap', 'node', ev => {
     const t = ev.target;
     showDetails(t.data('ref'));
@@ -2496,7 +3267,7 @@ a{color:#1a73e8}
 
   $('#legend').innerHTML = Object.values(TYPES).map(v => '<span><i style="background:' + v[1] + ';border-color:' + v[2] + '"></i>' + esc(v[0]) + '</span>').join('') +
     '<span style="color:#1a73e8">&#9473;&#9654; ordem de execucao</span>';
-  const m = DATA.meta;
+  $('#ident').innerHTML = m.ident.map(f => esc(f[0]) + ': <b>' + esc(f[1]) + '</b>').join('<br>');
   $('#meta').innerHTML = esc(m.counts) + '<br>Gerado em ' + esc(m.generated);
   $('#alerts').innerHTML = DATA.alerts.length
     ? '<h2>Alertas (' + DATA.alerts.length + ')</h2><ul>' + DATA.alerts.map(a => '<li>' + esc(a) + '</li>').join('') + '</ul>'
@@ -2510,7 +3281,20 @@ a{color:#1a73e8}
 """
 
 
-def write_html(builder, path, title, libs_dir=None):
+def ident_fields(cfg):
+    """Identificacao do equipamento para o topo do HTML, o PNG e a comparacao."""
+    i = cfg.ident
+    return [["Equipamento", i["host"] or "nao informado na configuracao lida"], ["Versao", "BIG-IP " + i["version"] if i["version"] else "nao informada"],
+            ["Data do qkview", i["date"] or "nao informada (a entrada nao e um qkview)"], ["Origem", ", ".join(i["files"]) or "-"]]
+
+
+def file_id(cfg):
+    """hostname_AAAA-MM-DD, para o nome dos arquivos gerados."""
+    day = "-".join(reversed(cfg.ident["date"][:10].split("/")))
+    return re.sub(r"[^\w.-]+", "_", "_".join(x for x in (cfg.ident["host"], day) if x))
+
+
+def write_html(builder, path, title, libs_dir=None, other=None, no_config=False):
     g, cfg = builder.g, builder.cfg
     vs_list = []
     for vname, v in sorted(cfg.virtuals.items()):
@@ -2529,8 +3313,14 @@ def write_html(builder, path, title, libs_dir=None):
         "nodes": list(g.nodes.values()), "edges": g.edges, "vsList": vs_list,
         "alerts": sorted(set(builder.alerts)),
         "meta": {"counts": counts, "generated": _dt.datetime.now().strftime("%d/%m/%Y %H:%M"),
-                 "sources": cfg.sources},
+                 "sources": cfg.sources, "ident": ident_fields(cfg), "file": file_id(cfg) or "f5"},
     }
+    if other:
+        data["compare"] = {"idents": [ident_fields(cfg), ident_fields(other)], "groups": compare(cfg, other), "details": not no_config}
+        if no_config:
+            for grp in data["compare"]["groups"]:
+                for d in grp["diff"] + grp["ip"]:
+                    d.update(a=[], b=[], ip=[])
     blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     html = (HTML_TEMPLATE.replace("__LIBS__", libs_html(libs_dir))
             .replace("__TITLE__", title.replace("<", "&lt;")).replace("__DATA__", blob))
@@ -2571,18 +3361,22 @@ def asm_table(fh):
     return buf.decode("utf-8", "replace") if inside else ""
 
 
-def load_inputs(paths):
-    texts = []
+def load_inputs(paths, ident=None):
+    """[(rotulo, texto)]; ident recebe os arquivos de origem e a data do qkview."""
+    texts, newest = [], 0
+    ident = {} if ident is None else ident
     for p in paths:
         P = Path(p)
         if not P.exists():
             sys.exit("arquivo nao encontrado: %s" % p)
+        ident.setdefault("files", []).append(P.name or str(P))
         if P.is_dir():
             for f in sorted(list(P.rglob("bigip.conf")) + list(P.rglob("bigip_base.conf"))):
                 texts.append((str(f), f.read_text(encoding="utf-8", errors="replace")))
         elif tarfile.is_tarfile(str(P)):
             with tarfile.open(str(P)) as tf:
                 for m in tf:  # em sequencia: voltar atras no .gz obrigaria a descompactar de novo
+                    newest = max(newest, m.mtime)
                     if m.isfile() and CONF_RE.search(m.name):
                         texts.append(("%s:%s" % (P.name, m.name), tf.extractfile(m).read().decode("utf-8", "replace")))
                     elif m.isfile() and m.name.lstrip("./") == "asm_module.xml":
@@ -2591,15 +3385,31 @@ def load_inputs(paths):
                             texts.append(("%s:%s" % (P.name, m.name), table))
         else:
             texts.append((str(P), P.read_text(encoding="utf-8", errors="replace")))
+            if "status.availability-state" in texts[-1][1]:
+                ident["status_date"] = _dt.datetime.fromtimestamp(P.stat().st_mtime).strftime("%d/%m/%Y %H:%M") + " (data do arquivo)"
+    if newest:  # o arquivo mais novo do pacote e gravado durante a coleta
+        ident["date"] = _dt.datetime.fromtimestamp(newest).strftime("%d/%m/%Y %H:%M")
     if not texts:
         sys.exit("nenhum bigip.conf encontrado nas entradas informadas")
     return texts
 
 
+def load_device(paths, anon=None):
+    cfg = F5Config(anon)
+    for label, text in load_inputs(paths, cfg.ident):
+        cfg.load(label, text)
+    if anon:
+        cfg.ident["files"] = [anon.text(f) for f in cfg.ident["files"]]
+    return cfg
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Gera fluxograma interativo das aplicacoes F5 BIG-IP.")
     ap.add_argument("inputs", nargs="+", help="qkview, bigip.conf ou diretorio")
-    ap.add_argument("-o", "--output", default="f5_fluxo.html", help="arquivo HTML de saida")
+    ap.add_argument("-o", "--output", help="arquivo HTML de saida (padrao: f5_fluxo_<hostname>_<data>.html)")
+    ap.add_argument("--comparar", metavar="ARQ", help="segundo equipamento, para comparar com a entrada (qkview, bigip.conf ou diretorio)")
+    ap.add_argument("--anonimizar", action="store_true", help="troca nomes, IPs, hosts e certificados por valores ficticios")
+    ap.add_argument("--sem-config", action="store_true", help="omite a configuracao bruta e o codigo das iRules")
     ap.add_argument("--title", default="Fluxo das aplicacoes F5")
     ap.add_argument("--nat", "--firewall", "--fortigate", dest="nat", action="append", default=[],
                     help="config do firewall/NAT de entrada: 'arquivo' (tipo detectado) ou 'tipo:arquivo'. "
@@ -2611,13 +3421,18 @@ def main(argv=None):
     ap.add_argument("--origin", default=None, help="origem da zona, se o arquivo nao tiver $ORIGIN")
     ap.add_argument("--csv", help="exporta os caminhos em CSV (separador ;)")
     ap.add_argument("--json", help="exporta o grafo em JSON")
-    ap.add_argument("--libs", help="diretorio com cytoscape.min.js, dagre.min.js e cytoscape-dagre.js "
-                                   "para embutir no HTML (uso offline)")
+    ap.add_argument("--libs", help="outra pasta com cytoscape.min.js, dagre.min.js e cytoscape-dagre.js (padrao: libs/, ao lado do script)")
     a = ap.parse_args(argv)
 
-    cfg = F5Config()
-    for label, text in load_inputs(a.inputs):
-        cfg.load(label, text)
+    packs = [p for p in a.inputs if Path(p).is_file() and tarfile.is_tarfile(p)]
+    if len(packs) == 2 and not a.comparar:  # dois qkviews: compara em vez de misturar os objetos
+        a.comparar = packs[1]
+        a.inputs = [p for p in a.inputs if p != packs[1]]
+    elif len(packs) > 1:
+        print("aviso: %d qkviews na mesma entrada; objetos de mesmo nome sao sobrescritos. Para comparar, informe dois." % len(packs), file=sys.stderr)
+    anon = Anonymizer() if a.anonimizar else None
+    cfg = load_device(a.inputs, anon)
+    other = load_device([a.comparar], anon) if a.comparar else None
 
     vips = []
     for f in a.nat:
@@ -2630,10 +3445,19 @@ def main(argv=None):
         recs += load_fqdn_csv(f)
     for f in a.zone:
         recs += parse_zone(Path(f).read_text(encoding="utf-8", errors="replace"), a.origin)
+    vips = [{k: mask_secrets(x) if isinstance(x, str) else x for k, x in r.items()} for r in vips]
+    if anon:
+        vips, recs = anon.deep(vips), [(anon.text(n), t, anon.text(val)) for n, t, val in recs]
     fqdns = resolve_fqdns(recs) if recs else {}
 
     b = Builder(cfg, vips, fqdns).build()
-    write_html(b, a.output, a.title, a.libs)
+    if a.sem_config:
+        for n in b.g.nodes.values():
+            for k in ("raw", "code", "lines"):
+                n["info"].pop(k, None)
+    name = file_id(cfg)
+    a.output = a.output or "f5_fluxo%s.html" % ("_" + name if name else "")
+    write_html(b, a.output, a.title, a.libs, other, a.sem_config)
     if a.csv:
         write_csv(b, a.csv)
     if a.json:
@@ -2647,6 +3471,10 @@ def main(argv=None):
         print("%d regras de NAT de entrada no total" % len(vips))
     if fqdns:
         print("%d FQDNs lidos" % len(fqdns))
+    if other:
+        for grp in compare(cfg, other):
+            print("comparacao, %s: %d so em A, %d so em B, %d diferentes, %d so no IP"
+                  % (grp["title"], len(grp["onlyA"]), len(grp["onlyB"]), len(grp["diff"]), len(grp["ip"])))
     print("%d alertas" % len(set(b.alerts)))
     print("HTML: %s" % a.output)
     if a.csv:
