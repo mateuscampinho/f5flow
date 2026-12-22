@@ -28,7 +28,7 @@ Entradas do F5 (podem ser combinadas, varios arquivos):
     - qkview (.qkview / .tar.gz)  -> extrai bigip.conf e bigip_base.conf de config/ e config/partitions/*/
     - diretorio                   -> procura todos os bigip.conf e bigip_base.conf recursivamente
     - arquivo .conf               -> lido diretamente
-    - modo do WAF (opcional)      -> saida de: tmsh -c "cd /; list asm policy recursive all-properties"
+    - modo do WAF (opcional)      -> saida de "list asm policy all-properties" de cada particao (ver README, 3.1)
 
 NAT de entrada (--nat, repetivel; o tipo e detectado pelo conteudo ou informado
 como tipo:arquivo):
@@ -466,7 +466,7 @@ class F5Config:
         elif t2 == ("asm", "policy"):
             items = parse_body(body)
             words = [w[0] for w, ch in items if len(w) == 1 and ch is None]
-            # 'cd /; list ... recursive' mostra 'Particao/politica', sem a barra inicial
+            # listagem recursiva a partir de / mostra 'Particao/politica', sem a barra inicial
             name = "/" + toks[2] if "/" in toks[2] and not toks[2].startswith("/") else name
             new = {"raw": raw, "mode": kv1(items, "blocking-mode", ""), "inactive": "inactive" in words}
             old = self.asm_policies.get(name)
@@ -1742,8 +1742,8 @@ class Builder:
             gaps.sort(key=lambda x: ("alta", "media", "baixa").index(x[0]))
             g.nodes[vid]["info"]["protection"] = {"layers": layers, "gaps": gaps, "afm": afm}
         if unknown:
-            self.alerts.append("Modo de bloqueio desconhecido em %d politica(s) WAF. Gere no F5 e passe junto com o qkview: "
-                               'tmsh -c "cd /; list asm policy recursive all-properties" > waf.txt' % len(unknown))
+            self.alerts.append("Modo de bloqueio desconhecido em %d politica(s) WAF: %s. Gere o waf.txt no F5 (README, secao 3.1) "
+                               "e passe junto com o qkview." % (len(unknown), ", ".join(sorted(short(p) for p in unknown))))
 
     def vs_fields(self, vname, v, up):
         cfg = self.cfg

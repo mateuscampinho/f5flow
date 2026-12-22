@@ -98,10 +98,10 @@ Objetos interpretados: `ltm virtual`, `pool`, `node`, `policy`, `rule` (iRules),
 
 > **Como obter:** gere o qkview pela GUI (*System › Support › New Support Snapshot*) ou via `tmsh`/`qkview`. Alternativamente, copie `/config/bigip.conf`, `/config/bigip_base.conf` (route domains e módulos provisionados) e `/config/partitions/*/bigip.conf` do equipamento.
 
-**Modo de bloqueio do WAF (opcional).** O `bigip.conf` normalmente não informa se cada política ASM bloqueia ou só registra; o VS aparece então como "WAF verificar". Para completar, gere em cada BIG-IP, no bash:
+**Modo de bloqueio do WAF (opcional).** O `bigip.conf` normalmente não informa se cada política ASM bloqueia ou só registra; o VS aparece então como "WAF verificar". Para completar, gere em cada BIG-IP, no bash (o comando percorre todas as partições):
 
 ```bash
-tmsh -c "cd /; list asm policy recursive all-properties" > /var/tmp/waf.txt
+for p in $(tmsh -q list auth partition one-line | awk '{print $3}'); do tmsh -q -c "cd /$p; list asm policy all-properties" | sed "s#^asm policy \([^/]\)#asm policy /$p/\1#"; done > /var/tmp/waf.txt
 ```
 
 E passe o arquivo junto com o qkview do mesmo equipamento:

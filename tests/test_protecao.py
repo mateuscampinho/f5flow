@@ -134,7 +134,7 @@ class QkviewReal(unittest.TestCase):
     def test_modo_do_waf_desconhecido_nao_e_ok(self):
         b = build(vs(USE_L7), l7(WAF_ALL), "asm policy /Common/w {\n active\n encoding utf-8\n}\n")
         self.assertEqual(layer(protection(b), "WAF")[1], "verificar")
-        self.assertTrue([a for a in b.alerts if "list asm policy" in a])
+        self.assertTrue([a for a in b.alerts if "waf.txt" in a])
 
     def test_modo_do_waf_em_arquivo_complementar(self):
         curto = "asm policy /App/w {\n active\n encoding utf-8\n}\n"
@@ -143,6 +143,12 @@ class QkviewReal(unittest.TestCase):
         for mode, st in (("enabled", "ok"), ("disabled", "parcial")):
             for confs in ((curto, extra % mode), (extra % mode, curto)):
                 self.assertEqual(layer(protection(build(vs(USE_L7), rules, *confs)), "WAF")[1], st)
+
+    def test_modo_do_waf_de_varias_particoes_no_mesmo_arquivo(self):
+        cfg = f5flow.F5Config()
+        bloco = "asm policy %s {\n active\n blocking-mode %s\n description none\n}\n"
+        cfg.load("waf.txt", bloco % ("/Common/w", "enabled") + bloco % ("/App/w", "disabled"))
+        self.assertEqual({n: p["mode"] for n, p in cfg.asm_policies.items()}, {"/Common/w": "enabled", "/App/w": "disabled"})
 
     def test_asm_profile_nao_e_defesa_contra_bots(self):
         prof = "/Common/http { }\n/Common/ASM_w { }"
