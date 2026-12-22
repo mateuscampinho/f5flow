@@ -425,7 +425,7 @@ class Comparacao(unittest.TestCase):
         self.assertEqual(c(LOJA + so % "a"), {"vs_loja": "igual", "vs_dns": "igual", "vs_a": "igual"})
         self.assertEqual(c(LOJA + so % "b"), {"vs_loja": "igual", "vs_dns": "igual", "vs_a": "soA", "vs_b": "soB"})
         ip = c(LOJA.replace("10.30.0.53", "10.31.0.53") + so % "a")
-        self.assertEqual((ip["vs_dns"], ip["vs_loja"]), ("ip", "igual"))
+        self.assertEqual((ip["vs_dns"], ip["vs_loja"]), ("igual", "igual"))  # IP diferente e esperado
         # iRule, monitor do pool escolhido pela iRule e modo do WAF mudam o VS que os usa, e so ele
         for de, para in (('"/app"', '"/novo"'), ("recv OK", "recv PRONTO"), ("monitor /Common/mon_a and /Common/mon_b", "monitor /Common/mon_b")):
             r = c(LOJA.replace(de, para) + so % "a")

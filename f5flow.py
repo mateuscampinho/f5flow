@@ -1741,7 +1741,7 @@ def used_objects(cfg, vname):
 
 
 def compare_vs(ba, bb):
-    """Situacao de cada VS nos dois equipamentos, contando os objetos que ele usa."""
+    """Situacao de cada VS (igual, dif, soA, soB), contando os objetos que ele usa. IP diferente conta como igual."""
     objects = compare_objects(ba.cfg, bb.cfg)
     text = lambda k: "|".join(k)
     out = []
@@ -1753,7 +1753,7 @@ def compare_vs(ba, bb):
         if st in ("igual", "ip"):
             sts = {objects[k]["status"] for k in used}
             plain = [[(l[0], l[1]) for l in p] for p in prot]
-            st = "dif" if sts & {"dif", "soA", "soB"} or plain[0] != plain[1] else "ip" if "ip" in sts or st == "ip" else "igual"
+            st = "dif" if sts & {"dif", "soA", "soB"} or plain[0] != plain[1] else "igual"  # so o IP mudar e esperado
         out.append({"id": "vs:" + vname, "status": st, "objects": [text(me)] + [text(k) for k in used]})
     prefixes = {"ltm rule": "irule:", "ltm pool": "pool:", "ltm policy": "pol:", "asm policy": "waf:", "security firewall policy": "afm:",
                 "security ip-intelligence policy": "ipi:", "ltm virtual": "vs:"}
@@ -2875,7 +2875,7 @@ h1{font-size:15px;margin:0 0 4px}
 #cmp td,#cmp th{border:1px solid #e5e7eb;padding:5px 7px;vertical-align:top;text-align:left;word-break:break-word}
 #cmp table.dif td{width:50%;font:11.5px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap}
 .st{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:8px;margin:2px 4px 0 0;font-weight:600}
-.st.igual{background:#e5f6e6;color:#1b5e20}.st.ip{background:#dbeafe;color:#1e40af}.st.dif{background:#ffe0b2;color:#8a3c00}
+.st.igual{background:#e5f6e6;color:#1b5e20}.st.ip{background:#eceff1;color:#455a64;font-weight:400}.st.dif{background:#ffe0b2;color:#8a3c00}
 .st.soA,.st.soB{background:#eadcf8;color:#5b1a8b}
 #duo{display:none;flex:1;min-height:0;grid-template-columns:1fr 1fr}
 #duo.on{display:grid}
@@ -2933,7 +2933,7 @@ a{color:#1a73e8}
       <label>Direcao <select id="optDir"><option value="LR">esq. &rarr; dir.</option><option value="TB">cima &darr; baixo</option></select></label>
     </div>
   </header>
-  <div class="opts" id="cmpFilter" style="display:none;padding:0 12px 6px">Mostrar <select id="optSt"><option value="">todos</option><option value="x">com diferenca</option><option value="dif">diferentes</option><option value="ip">so no IP</option><option value="so">so em um equipamento</option><option value="igual">iguais</option></select></div>
+  <div class="opts" id="cmpFilter" style="display:none;padding:0 12px 6px">Mostrar <select id="optSt"><option value="">todos</option><option value="x">com diferenca</option><option value="dif">diferentes</option><option value="so">so em um equipamento</option><option value="igual">iguais</option></select></div>
   <div id="list"></div>
   <div id="alerts"></div>
 </aside>
@@ -3019,7 +3019,7 @@ a{color:#1a73e8}
     {selector: 'edge[kind = "afm"], edge[kind = "staged"]', style: {'line-color': '#00838f', 'target-arrow-color': '#00838f'}},
     {selector: 'edge[kind = "staged"]', style: {'line-style': 'dashed'}},
     {selector: 'edge[kind = "seq"]', style: {'width': 3.5, 'line-color': '#1a73e8', 'target-arrow-color': '#1a73e8', 'arrow-scale': 1.3}},
-    ...[['dif', '#fb8c00'], ['ip', '#4a90e2'], ['so', '#8e24aa']].map(v => ({selector: 'node[st = "' + v[0] + '"]', style: {'underlay-color': v[1], 'underlay-opacity': 0.38, 'underlay-padding': 9}})),
+    ...[['dif', '#fb8c00'], ['so', '#8e24aa']].map(v => ({selector: 'node[st = "' + v[0] + '"]', style: {'underlay-color': v[1], 'underlay-opacity': 0.38, 'underlay-padding': 9}})),
     {selector: '.faded', style: {'opacity': 0.18}}
   ];
   const canvas = sel => cytoscape({container: $(sel), style: style, autounselectify: true, wheelSensitivity: 0.25, minZoom: 0.03, maxZoom: 3});
@@ -3180,8 +3180,9 @@ a{color:#1a73e8}
 
   // ---- comparacao lado a lado ----
   const RE_IP = /(?:\d{1,3}\.){3}\d{1,3}(?:%\d+)?/g;
+  const anyIp = t => t.replace(RE_IP, '<IP>');
   const plain = n => n.type + '|' + n.label.replace(/^\d+\. /, '').replace(/passo \d+/, '').replace(/\s+/g, '');
-  const noIp = n => plain(n).replace(RE_IP, '<IP>');
+  const noIp = n => anyIp(plain(n));
   const worst = (a, b) => ['', 'ip', 'dif', 'so'].indexOf(a) > ['', 'ip', 'dif', 'so'].indexOf(b) ? a : b;
   const objOf = ref => CMP && CMP.objects[CMP.nodes[ref]];
   const all = (n, st) => { n.st = st; n.kids.forEach(c => all(c, st)); };
@@ -3284,31 +3285,33 @@ a{color:#1a73e8}
   function objDiffHtml(ob) {
     if (!CMP.details) return '<p class="meta">Linhas omitidas (--sem-config).</p>';
     return (ob.a.length + ob.b.length ? '<div class="meta">A | B</div>' + pair(ob.a.join('\n'), ob.b.join('\n')) : '') +
-      (ob.ip.length ? '<div class="meta">So no IP (pode ser esperado)</div>' + pair(ob.ip.map(x => x[0]).join('\n'), ob.ip.map(x => x[1]).join('\n')) : '');
+      (ob.ip.length ? '<details><summary class="meta">IPs (' + ob.ip.length + ')</summary>' + pair(ob.ip.map(x => x[0]).join('\n'), ob.ip.map(x => x[1]).join('\n')) + '</details>' : '');
   }
 
   function vsCompareHtml(id) {
     const c = CMP.vs.find(v => v.id === id), infos = ['a', 'b'].map(k => inDev(k, id) ? DEV[k].N.get(id).info : null);
     let h = '<h2>' + esc((inDev('a', id) || inDev('b', id)).name) + ' ' + stTag(c.status) + '</h2>' +
-      '<p class="meta">Laranja: diferente. Azul: muda so o IP. Roxo: so existe deste lado. Clique em um elemento para ver os detalhes.</p>';
-    const obs = c.objects.map(k => CMP.objects[k]).filter(x => x), diff = obs.filter(x => x.status !== 'igual'), order = {dif: 0, soA: 1, soB: 1, ip: 2};
+      '<p class="meta">Laranja: diferente. Roxo: so existe deste lado. IPs diferentes sao esperados e nao contam. Clique em um elemento para ver os detalhes.</p>';
+    const obs = c.objects.map(k => CMP.objects[k]).filter(x => x), diff = obs.filter(x => x.status !== 'igual' && x.status !== 'ip'), order = {dif: 0, soA: 1, soB: 1};
     h += '<h3>Configuracao: ' + (diff.length ? diff.length + ' de ' + obs.length + ' objetos nao batem' : 'os ' + obs.length + ' objetos usados batem') + '</h3>';
     diff.sort((x, y) => order[x.status] - order[y.status]).forEach(x => {
       const head = stTag(x.status) + esc(x.kind) + ' <b>' + esc(x.name) + '</b>';
       h += x.status === 'soA' || x.status === 'soB' ? '<div style="margin-top:8px">' + head + '</div>'
-        : '<details' + (x.status === 'dif' ? ' open' : '') + '><summary>' + head + '</summary>' + objDiffHtml(x) + '</details>';
+        : '<details open><summary>' + head + '</summary>' + objDiffHtml(x) + '</details>';
     });
     const same = obs.filter(x => x.status === 'igual');
     if (same.length) h += '<details><summary>Iguais (' + same.length + ')</summary><p>' + same.map(x => esc(x.kind + ' ' + x.name)).join('<br>') + '</p></details>';
+    const ips = obs.filter(x => x.status === 'ip');
+    if (ips.length) h += '<details><summary class="meta">Iguais, com outro IP (' + ips.length + ')</summary>' + ips.map(x => '<p class="meta">' + esc(x.kind + ' ' + x.name) + '</p>' + (CMP.details ? pair(x.ip.map(y => y[0]).join('\n'), x.ip.map(y => y[1]).join('\n')) : '')).join('') + '</details>';
     if (!infos[0] || !infos[1]) return h;
     const L = infos.map(i => new Map(i.protection.layers.map(l => [l[0], l])));
     h += '<h3>Protecao</h3><table class="lado"><tr><td><b>Camada</b></td><td><b>A</b></td><td><b>B</b></td></tr>' + Array.from(new Set([...L[0].keys(), ...L[1].keys()])).map(k => {
       const x = L[0].get(k), y = L[1].get(k), cell = l => l ? tag(l[1], ST[l[1]]) + '<br>' + esc(l[2]) : '-';
-      return '<tr' + (x && y && x[1] === y[1] && x[2] === y[2] ? '' : ' class="mud"') + '><td>' + esc(k) + '</td><td>' + cell(x) + '</td><td>' + cell(y) + '</td></tr>';
+      return '<tr' + (x && y && x[1] === y[1] && anyIp(x[2]) === anyIp(y[2]) ? '' : ' class="mud"') + '><td>' + esc(k) + '</td><td>' + cell(x) + '</td><td>' + cell(y) + '</td></tr>';
     }).join('') + '</table>';
     const lists = (title, get) => {
-      const s = infos.map(i => new Map(get(i).map(g => [g[1], g])));
-      const only = (x, y) => Array.from(x.values()).filter(g => !y.has(g[1])), a = only(s[0], s[1]), b = only(s[1], s[0]), li = g => '<li>' + tag(g[0], g[0]) + esc(g[1]) + '</li>';
+      const s = infos.map(i => new Map(get(i).map(g => [anyIp(g[1]), g])));
+      const only = (x, y) => Array.from(x.values()).filter(g => !y.has(anyIp(g[1]))), a = only(s[0], s[1]), b = only(s[1], s[0]), li = g => '<li>' + tag(g[0], g[0]) + esc(g[1]) + '</li>';
       return '<h3>' + title + '</h3><p class="meta">' + (s[0].size - a.length) + ' em comum</p>' +
         (a.length ? '<b>So em A</b><ul class="gaps">' + a.map(li).join('') + '</ul>' : '') + (b.length ? '<b>So em B</b><ul class="gaps">' + b.map(li).join('') + '</ul>' : '');
     };
@@ -3416,7 +3419,7 @@ a{color:#1a73e8}
     let h = '<h2>' + esc(n.label.replace(/\n/g, ' \u00b7 ')) + '</h2><div class="meta">' + esc((TYPES[n.type] || [n.type])[0]) + '</div>';
     if (mode === 'lado') h = '<p><button data-back="1">Voltar a comparacao do VS</button> <span class="meta">detalhes do equipamento ' + (D === DATA ? 'A' : 'B') + '</span></p>' + h;
     const ob = objOf(id);
-    if (ob && ob.status !== 'igual') h += '<h3>Comparacao ' + stTag(ob.status) + '</h3>' + (ob.status === 'dif' || ob.status === 'ip' ? objDiffHtml(ob) : '');
+    if (ob && ob.status !== 'igual' && ob.status !== 'ip') h += '<h3>Comparacao ' + stTag(ob.status) + '</h3>' + (ob.status === 'dif' ? objDiffHtml(ob) : '');
     if (info.steps) h += stepsHtml(info.steps);
     if (info.notices && info.notices.length) h += '<h3>Alertas deste VS (' + info.notices.length + ')</h3><ul class="gaps">' +
       info.notices.map(g => '<li>' + tag(g[0], g[0]) + esc(g[1]) + '</li>').join('') + '</ul>';
@@ -3508,28 +3511,28 @@ a{color:#1a73e8}
     const list = a => a.length ? esc(a.join('\n')).replace(/\n/g, '<br>') : '<span class="meta">nenhum</span>';
     const two = (l, r) => '<table class="dif"><tr><td>' + (esc(l) || '-') + '</td><td>' + (esc(r) || '-') + '</td></tr></table>';
     const item = d => c.details
-      ? '<details><summary>' + esc(d.name) + ' <span class="meta">(' + (d.a.length + d.b.length ? (d.a.length + d.b.length) + ' linha(s) diferente(s)' : '') +
-        (d.ip.length ? (d.a.length + d.b.length ? ' e ' : '') + d.ip.length + ' so no IP' : '') + ')</span></summary>' +
+      ? '<details><summary>' + esc(d.name) + ' <span class="meta">(' + (d.a.length + d.b.length ? (d.a.length + d.b.length) + ' linha(s) diferente(s)' : d.ip.length + ' linha(s)') +
+        ')</span></summary>' +
         (d.a.length + d.b.length ? two(d.a.join('\n'), d.b.join('\n')) : '') +
-        (d.ip.length ? '<div class="meta">Diferencas so de IP, que podem ser esperadas:</div>' + two(d.ip.map(x => x[0]).join('\n'), d.ip.map(x => x[1]).join('\n')) : '') + '</details>'
+        (d.ip.length ? '<div class="meta">IPs</div>' + two(d.ip.map(x => x[0]).join('\n'), d.ip.map(x => x[1]).join('\n')) : '') + '</details>'
       : '<div>' + esc(d.name) + '</div>';
     let h = '<h2>Comparacao entre os equipamentos</h2><table><tr><th>A</th><th>B</th></tr><tr><td>' +
       c.idents.map(i => i.map(f => esc(f[0] + ': ' + f[1])).join('<br>')).join('</td><td>') + '</td></tr></table>' +
-      '<p class="meta">Datas de criacao e alteracao sao ignoradas. Senhas e chaves aparecem mascaradas e nao sao comparadas.</p>' +
-      '<table><tr><th>Objeto</th><th>So em A</th><th>So em B</th><th>Diferentes</th><th>Diferentes so no IP</th><th>Iguais</th></tr>' +
-      c.groups.map(g => '<tr><td>' + esc(g.title) + '</td><td>' + [g.onlyA.length, g.onlyB.length, g.diff.length, g.ip.length, g.same].join('</td><td>') + '</td></tr>').join('') + '</table>';
+      '<p class="meta">Datas de criacao e alteracao sao ignoradas. Senhas e chaves aparecem mascaradas e nao sao comparadas. Objetos que mudam so no IP contam como iguais.</p>' +
+      '<table><tr><th>Objeto</th><th>So em A</th><th>So em B</th><th>Diferentes</th><th>Iguais</th></tr>' +
+      c.groups.map(g => '<tr><td>' + esc(g.title) + '</td><td>' + [g.onlyA.length, g.onlyB.length, g.diff.length, g.same + g.ip.length].join('</td><td>') + '</td></tr>').join('') + '</table>';
     const by = st => c.vs.filter(v => v.status === st).length, name = v => (inDev('a', v.id) || inDev('b', v.id)).name;
     h += '<h3>Situacao de cada VS</h3><p class="meta">Conta tambem os objetos que o VS usa: pools, monitores, iRules, policies, perfis e politicas de seguranca. Clique para ver os dois fluxos lado a lado.</p><p>' +
-      ['igual', 'ip', 'dif', 'soA', 'soB'].map(st => stTag(st) + by(st)).join(' &nbsp; ') + '</p>' +
+      ['igual', 'dif', 'soA', 'soB'].map(st => stTag(st) + by(st)).join(' &nbsp; ') + '</p>' +
       '<table><tr><th>VS</th><th>Situacao</th><th>O que nao bate</th></tr>' + c.vs.filter(v => v.status !== 'igual').map(v => '<tr><td><a href="#" data-open="' + esc(v.id) + '">' + esc(name(v)) + '</a></td><td>' + stTag(v.status) + '</td><td>' +
-        (v.status.indexOf('so') === 0 ? esc(twinText(v.status === 'soA' ? 'a' : 'b', v.id) || '-') : esc(v.objects.map(k => c.objects[k]).filter(x => x && x.status !== 'igual').map(x => x.kind + ' ' + x.name + (x.status === 'dif' ? '' : ' (' + STN[x.status] + ')')).join(', ') || 'camadas de protecao')) +
+        (v.status.indexOf('so') === 0 ? esc(twinText(v.status === 'soA' ? 'a' : 'b', v.id) || '-') : esc(v.objects.map(k => c.objects[k]).filter(x => x && x.status !== 'igual' && x.status !== 'ip').map(x => x.kind + ' ' + x.name + (x.status === 'dif' ? '' : ' (' + STN[x.status] + ')')).join(', ') || 'camadas de protecao')) +
         '</td></tr>').join('') + '</table>';
     c.groups.forEach(g => {
       if (!(g.onlyA.length + g.onlyB.length + g.diff.length + g.ip.length)) return;
       h += '<h3>' + esc(g.title) + '</h3>';
       if (g.onlyA.length + g.onlyB.length) h += '<table><tr><th>So em A</th><th>So em B</th></tr><tr><td>' + list(g.onlyA) + '</td><td>' + list(g.onlyB) + '</td></tr></table>';
       if (g.diff.length) h += '<b>Diferentes</b>' + g.diff.map(item).join('');
-      if (g.ip.length) h += '<p><b>Diferentes so no IP</b> <span class="meta">(podem ser esperadas)</span></p>' + g.ip.map(item).join('');
+      if (g.ip.length) h += '<details><summary class="meta">Iguais, com outro IP (' + g.ip.length + ')</summary>' + g.ip.map(item).join('') + '</details>';
     });
     return h;
   }
@@ -3573,7 +3576,8 @@ a{color:#1a73e8}
     $('#meta').innerHTML = devs.map(k => esc(DEV[k].data.meta.counts)).join('<br>') + '<br>Gerado em ' + esc(DATA.meta.generated);
     const list = a => '<ul>' + a.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>';
     if (both) {
-      const A = DATA.alerts, B = DATA.other.alerts, a = A.filter(x => !B.includes(x)), b = B.filter(x => !A.includes(x)), c = A.filter(x => B.includes(x));
+      const A = DATA.alerts, B = DATA.other.alerts, ia = A.map(anyIp), ib = B.map(anyIp);
+      const a = A.filter((x, i) => !ib.includes(ia[i])), b = B.filter((x, i) => !ia.includes(ib[i])), c = A.filter((x, i) => ib.includes(ia[i]));
       $('#alerts').innerHTML = '<h2>Alertas</h2>' + [['So em A', a], ['So em B', b], ['Nos dois', c]].map(g => '<details' + (g[0] === 'Nos dois' ? '' : ' open') + '><summary>' + g[0] + ' (' + g[1].length + ')</summary>' + list(g[1]) + '</details>').join('');
     } else {
       $('#alerts').innerHTML = D.alerts.length ? '<h2>Alertas (' + D.alerts.length + ')</h2>' + list(D.alerts) : '<h2>Alertas</h2><p class="meta">Nenhum.</p>';
@@ -3789,8 +3793,8 @@ def main(argv=None):
         print("%d FQDNs lidos" % len(fqdns))
     if other:
         for grp in compare(cfg, other):
-            print("comparacao, %s: %d so em A, %d so em B, %d diferentes, %d so no IP"
-                  % (grp["title"], len(grp["onlyA"]), len(grp["onlyB"]), len(grp["diff"]), len(grp["ip"])))
+            print("comparacao, %s: %d so em A, %d so em B, %d diferentes, %d iguais"
+                  % (grp["title"], len(grp["onlyA"]), len(grp["onlyB"]), len(grp["diff"]), grp["same"] + len(grp["ip"])))
     print("%d alertas" % len(set(b.alerts)))
     print("HTML: %s" % a.output)
     if a.csv:
