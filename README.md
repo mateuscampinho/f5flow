@@ -90,7 +90,7 @@ Pode-se passar vários arquivos na mesma execução; tudo é combinado.
 
 | Tipo | O que é lido |
 |---|---|
-| **qkview** (`.qkview`, `.tar.gz`) | `bigip.conf` e `bigip_base.conf` de `config/` e `config/partitions/*/` |
+| **qkview** (`.qkview`, `.tar.gz`) | `bigip.conf` e `bigip_base.conf` de `config/` e `config/partitions/*/`, e as políticas ASM do `asm_module.xml` |
 | **Diretório** | todos os arquivos `bigip.conf` e `bigip_base.conf` encontrados recursivamente |
 | **Arquivo `.conf`** | lido diretamente |
 
@@ -98,16 +98,16 @@ Objetos interpretados: `ltm virtual`, `pool`, `node`, `policy`, `rule` (iRules),
 
 > **Como obter:** gere o qkview pela GUI (*System › Support › New Support Snapshot*) ou via `tmsh`/`qkview`. Alternativamente, copie `/config/bigip.conf`, `/config/bigip_base.conf` (route domains e módulos provisionados) e `/config/partitions/*/bigip.conf` do equipamento.
 
-**Modo de bloqueio do WAF (opcional).** O `bigip.conf` normalmente não informa se cada política ASM bloqueia ou só registra; o VS aparece então como "WAF verificar". Para completar, consulte a API local de cada BIG-IP, no bash como root (deve listar todas as partições):
+**Modo de bloqueio do WAF.** Com um qkview, o script lê o modo de cada política ASM no `asm_module.xml` do próprio pacote (campo `flg_disable_rejects` da tabela `PL_POLICIES`; conferido no TMOS 17.1.3.6). Se o dado não existir, por exemplo ao usar só o `bigip.conf`, o VS aparece como "WAF verificar". Nesse caso, consulte a API local do BIG-IP, no bash como root:
 
 ```bash
 curl -sku admin: 'http://localhost:8100/mgmt/tm/asm/policies?$select=fullPath,enforcementMode,active' > /var/tmp/waf.json
 ```
 
-E passe o arquivo junto com o qkview do mesmo equipamento:
+E passe o arquivo junto com a configuração do mesmo equipamento:
 
 ```bash
-python f5flow.py cliente.qkview waf.json -o fluxo.html
+python f5flow.py bigip.conf waf.json -o fluxo.html
 ```
 
 A saída de texto de `tmsh list asm policy all-properties` também é aceita, mas pode trazer só a partição atual.

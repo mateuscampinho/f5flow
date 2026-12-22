@@ -197,7 +197,46 @@ class QkviewReal(unittest.TestCase):
         self.assertIsNone(achado("defaults-from /Common/pai", pai))
 
 
+def asm_xml(rows, antes=""):
+    linhas = "".join("   <row>\n    <id>1</id>\n    <name>%s</name>\n%s   </row>\n" % (
+        n, "" if f is None else "    <flg_disable_rejects>%s</flg_disable_rejects>\n" % f) for n, f in rows)
+    return ("<ASM>\n%s  <PL_POLICIES>\n%s  </PL_POLICIES>\n  <OUTRA>\n   <row>\n    <name>/App/x</name>\n"
+            "    <flg_disable_rejects>0</flg_disable_rejects>\n   </row>\n  </OUTRA>\n" % (antes, linhas)).encode()
+
+
 class Entrada(unittest.TestCase):
+    def carrega(self, arquivos, extra=()):
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d) / "x.qkview"
+            with tarfile.open(str(q), "w:gz") as tf:
+                for nome, dados in arquivos:
+                    ti = tarfile.TarInfo(nome)
+                    ti.size = len(dados)
+                    tf.addfile(ti, io.BytesIO(dados))
+            cfg = f5flow.F5Config()
+            for label, text in f5flow.load_inputs([str(q)]) + list(extra):
+                cfg.load(label, text)
+            return cfg
+
+    def test_modo_do_waf_vem_do_qkview(self):
+        conf = b"asm policy /App/a {\n active\n}\nasm policy /App/b {\n inactive\n}\nasm policy /App/c {\n active\n}\n"
+        xml = asm_xml([("/App/a", 0), ("/App/b", 1), ("/App/c", None)], antes="<lixo & invalido>" * 150000)
+        for ordem in (1, -1):
+            cfg = self.carrega([("config/bigip.conf", conf), ("asm_module.xml", xml)][::ordem])
+            self.assertEqual({n: (p["mode"], p["inactive"]) for n, p in cfg.asm_policies.items()},
+                             {"/App/a": ("enabled", False), "/App/b": ("disabled", True), "/App/c": ("", False)})
+
+    def test_tabela_cortada_entre_blocos(self):
+        for n in range((1 << 20) - 60, (1 << 20) + 5, 7):
+            t = f5flow.asm_table(io.BytesIO(b"x" * n + asm_xml([("/App/a", 0)])))
+            self.assertIn("/App/a", t)
+            self.assertNotIn("/App/x", t)
+
+    def test_arquivo_complementar_prevalece_sobre_o_qkview(self):
+        extra = [("waf.json", '{"items": [{"fullPath": "/App/a", "enforcementMode": "transparent"}]}')]
+        cfg = self.carrega([("asm_module.xml", asm_xml([("/App/a", 0)]))], extra)
+        self.assertEqual(cfg.asm_policies["/App/a"]["mode"], "disabled")
+
     def test_qkview_inclui_bigip_base(self):
         with tempfile.TemporaryDirectory() as d:
             q = Path(d) / "x.qkview"

@@ -28,7 +28,7 @@ Entradas do F5 (podem ser combinadas, varios arquivos):
     - qkview (.qkview / .tar.gz)  -> extrai bigip.conf e bigip_base.conf de config/ e config/partitions/*/
     - diretorio                   -> procura todos os bigip.conf e bigip_base.conf recursivamente
     - arquivo .conf               -> lido diretamente
-    - modo do WAF (opcional)      -> JSON de /mgmt/tm/asm/policies (ver README, 3.1)
+    - modo do WAF (opcional)      -> ja vem do asm_module.xml do qkview; se faltar, JSON de /mgmt/tm/asm/policies (ver README, 3.1)
 
 NAT de entrada (--nat, repetivel; o tipo e detectado pelo conteudo ou informado
 como tipo:arquivo):
@@ -72,6 +72,7 @@ Limitacoes conhecidas:
 import argparse
 import csv
 import datetime as _dt
+import html
 import ipaddress
 import json
 import re
@@ -383,6 +384,9 @@ class F5Config:
     # -- carga -------------------------------------------------------------
     def load(self, label, text):
         self.sources.append(label)
+        if text.startswith("<PL_POLICIES>"):
+            self.load_asm_table(text)
+            return
         if text.lstrip("\ufeff \r\n\t").startswith("{"):
             try:
                 self.load_asm_json(text.lstrip("\ufeff"))
@@ -492,6 +496,16 @@ class F5Config:
         p["mode"] = mode or p["mode"]
         p["inactive"] = p["inactive"] if inactive is None else inactive
         p["raw"] = max(p["raw"], raw, key=len)
+
+    def load_asm_table(self, text):
+        """Tabela PL_POLICIES do asm_module.xml do qkview (lida por texto: o XML pode vir malformado)."""
+        for row in re.findall(r"<row>(.*?)</row>", text, re.S):
+            f = {k: html.unescape(v).strip() for k, v in re.findall(r"<(\w+)>([^<]*)</\1>", row)}
+            name, flag = f.get("name", ""), f.get("flg_disable_rejects")
+            # flg_disable_rejects: 1 = nao rejeita (transparente), 0 = bloqueia
+            mode = {"0": "enabled", "1": "disabled"}.get(flag, "")
+            if name.startswith("/") and not self.asm_policies.get(name, {}).get("mode"):
+                self._asm(name, "%s\nflg_disable_rejects: %s" % (name, flag), mode, None)
 
     def load_asm_json(self, text):
         """Resposta da API REST /mgmt/tm/asm/policies."""
@@ -1761,8 +1775,8 @@ class Builder:
             gaps.sort(key=lambda x: ("alta", "media", "baixa").index(x[0]))
             g.nodes[vid]["info"]["protection"] = {"layers": layers, "gaps": gaps, "afm": afm}
         if unknown:
-            self.alerts.append("Modo de bloqueio desconhecido em %d politica(s) WAF: %s. Gere o waf.json no F5 (README, secao 3.1) "
-                               "e passe junto com o qkview." % (len(unknown), ", ".join(sorted(short(p) for p in unknown))))
+            self.alerts.append("Modo de bloqueio desconhecido em %d politica(s) WAF: %s. Use o qkview completo ou gere o waf.json "
+                               "no F5 (README, secao 3.1)." % (len(unknown), ", ".join(sorted(short(p) for p in unknown))))
 
     def vs_fields(self, vname, v, up):
         cfg = self.cfg
@@ -2280,6 +2294,23 @@ def write_csv(builder, path):
 # ---------------------------------------------------------------------------
 
 
+def asm_table(fh):
+    """Recorta PL_POLICIES do asm_module.xml em blocos, sem carregar o arquivo inteiro na memoria."""
+    start, end, buf, inside = b"<PL_POLICIES>", b"</PL_POLICIES>", b"", False
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        buf += chunk
+        if not inside:
+            i = buf.find(start)
+            if i < 0:
+                buf = buf[-len(start):]
+                continue
+            buf, inside = buf[i:], True
+        k = buf.find(end)
+        if k >= 0:
+            return buf[:k].decode("utf-8", "replace")
+    return buf.decode("utf-8", "replace") if inside else ""
+
+
 def load_inputs(paths):
     texts = []
     for p in paths:
@@ -2291,9 +2322,13 @@ def load_inputs(paths):
                 texts.append((str(f), f.read_text(encoding="utf-8", errors="replace")))
         elif tarfile.is_tarfile(str(P)):
             with tarfile.open(str(P)) as tf:
-                for m in tf.getmembers():
+                for m in tf:  # em sequencia: voltar atras no .gz obrigaria a descompactar de novo
                     if m.isfile() and CONF_RE.search(m.name):
                         texts.append(("%s:%s" % (P.name, m.name), tf.extractfile(m).read().decode("utf-8", "replace")))
+                    elif m.isfile() and m.name.lstrip("./") == "asm_module.xml":
+                        table = asm_table(tf.extractfile(m))
+                        if table:
+                            texts.append(("%s:%s" % (P.name, m.name), table))
         else:
             texts.append((str(P), P.read_text(encoding="utf-8", errors="replace")))
     if not texts:
