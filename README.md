@@ -98,6 +98,18 @@ Objetos interpretados: `ltm virtual`, `pool`, `node`, `policy`, `rule` (iRules),
 
 > **Como obter:** gere o qkview pela GUI (*System › Support › New Support Snapshot*) ou via `tmsh`/`qkview`. Alternativamente, copie `/config/bigip.conf`, `/config/bigip_base.conf` (route domains e módulos provisionados) e `/config/partitions/*/bigip.conf` do equipamento.
 
+**Modo de bloqueio do WAF (opcional).** O `bigip.conf` normalmente não informa se cada política ASM bloqueia ou só registra; o VS aparece então como "WAF verificar". Para completar, gere em cada BIG-IP, no bash:
+
+```bash
+tmsh -c "cd /; list asm policy recursive all-properties" > /var/tmp/waf.txt
+```
+
+E passe o arquivo junto com o qkview do mesmo equipamento:
+
+```bash
+python f5flow.py cliente.qkview waf.txt -o fluxo.html
+```
+
 ### 3.2 NAT de entrada — `--nat` (opcional)
 
 Informe a configuração do firewall que fica na frente do F5. O tipo é **detectado automaticamente** pelo conteúdo, ou pode ser forçado no formato `tipo:arquivo`. A opção pode ser repetida (vários equipamentos). Aliases aceitos: `--firewall`, `--fortigate`.
@@ -226,7 +238,8 @@ A tela tem três colunas:
 | **WAF (ASM)** | política ligada por LTM policy ou `ASM::enable`; modo bloqueio ou transparente; política inativa; regras e iRules que deixam tráfego sem WAF; perfil `websecurity` |
 | **Firewall (AFM)** | políticas dos contextos global, route domain e virtual server; aplicada ou staged; regra que libera tudo; falta de regra final de bloqueio; bloqueios sem log |
 | **Reputação de IP, DoS e bots** | política IP Intelligence e perfis associados ao VS |
-| **TLS** | HTTP em claro, HTTPS sem inspeção e tráfego sem TLS até os servidores |
+| **Bloqueio por iRule** | iRules que descartam tráfego por IP de origem |
+| **TLS** | TLS 1.0/1.1 não desabilitado no perfil client-ssl, HTTP em claro, HTTPS sem inspeção e tráfego sem TLS até os servidores |
 | **Log de segurança** | security log profile no VS |
 
 A gravidade considera a exposição: a mesma falha pesa mais em um VS com NAT ou IP público. A análise usa **somente a configuração**: não avalia assinaturas, exceções dentro da política ASM nem tráfego real. O que não pôde ser verificado (por exemplo, sem `bigip_base.conf`) é informado na tela.

@@ -128,6 +128,53 @@ class Afm(unittest.TestCase):
         self.assertIn("Nao foi possivel conferir", gaps(protection(b)))
 
 
+class QkviewReal(unittest.TestCase):
+    """Casos vistos em configuracao real, com dados ficticios."""
+
+    def test_modo_do_waf_desconhecido_nao_e_ok(self):
+        b = build(vs(USE_L7), l7(WAF_ALL), "asm policy /Common/w {\n active\n encoding utf-8\n}\n")
+        self.assertEqual(layer(protection(b), "WAF")[1], "verificar")
+        self.assertTrue([a for a in b.alerts if "list asm policy" in a])
+
+    def test_modo_do_waf_em_arquivo_complementar(self):
+        curto = "asm policy /App/w {\n active\n encoding utf-8\n}\n"
+        extra = "asm policy App/w {\n active\n blocking-mode %s\n encoding utf-8\n}\n"
+        rules = l7(WAF_ALL.replace("/Common/w", "/App/w"))
+        for mode, st in (("enabled", "ok"), ("disabled", "parcial")):
+            for confs in ((curto, extra % mode), (extra % mode, curto)):
+                self.assertEqual(layer(protection(build(vs(USE_L7), rules, *confs)), "WAF")[1], st)
+
+    def test_asm_profile_nao_e_defesa_contra_bots(self):
+        prof = "/Common/http { }\n/Common/ASM_w { }"
+        b = build(vs(profiles=prof), "security bot-defense asm-profile /Common/ASM_w {\n}\n")
+        self.assertEqual(layer(protection(b), "Defesa")[1], "falta")
+        self.assertIn("defesa contra bots", gaps(protection(b)))
+        self.assertIn("interno da politica ASM", str(b.g.nodes["vs:/Common/vs"]["info"]["fields"]))
+        b = build(vs(profiles=prof), "security bot-defense profile /Common/ASM_w {\n}\n")
+        self.assertEqual(layer(protection(b), "Defesa")[1], "ok")
+
+    def test_irule_que_descarta_por_ip(self):
+        rule = ("ltm rule /Common/r {\nwhen FLOW_INIT {\n if { [class match [IP::remote_addr] equals dg] } {\n"
+                "  drop\n }\n}\n}\n")
+        p = protection(build(vs("rules {\n /Common/r\n }"), rule))
+        self.assertIn("FLOW_INIT", layer(p, "Bloqueio por iRule")[2])
+        self.assertIn("A iRule r descarta", gaps(p))
+
+    def test_tls_antigo(self):
+        def achado(body, extra=""):
+            c = "ltm profile client-ssl /Common/c {\n%s\n}\n" % body
+            p = protection(build(vs(profiles="/Common/http { }\n/Common/c { }"), c, extra))
+            return next((g for g in p["gaps"] if "nao desabilita TLS" in g[1]), None)
+        self.assertIn("TLS 1.0 e 1.1", achado("options { dont-insert-empty-fragments no-tlsv1.3 }")[1])
+        self.assertIn("TLS 1.1.", achado("options { no-tlsv1 }")[1])
+        self.assertIsNone(achado("options { no-tlsv1 no-tlsv1.1 }"))
+        self.assertIsNone(achado("ciphers DEFAULT:!TLSv1:!TLSv1_1"))
+        self.assertIsNone(achado("ciphers ECDHE+TLSv1_2:TLSv1_3"))
+        self.assertEqual(achado("cipher-group /Common/g")[0], "baixa")
+        pai = "ltm profile client-ssl /Common/pai {\n options { no-tlsv1 no-tlsv1.1 }\n}\n"
+        self.assertIsNone(achado("defaults-from /Common/pai", pai))
+
+
 class Entrada(unittest.TestCase):
     def test_qkview_inclui_bigip_base(self):
         with tempfile.TemporaryDirectory() as d:

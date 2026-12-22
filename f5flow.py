@@ -28,6 +28,7 @@ Entradas do F5 (podem ser combinadas, varios arquivos):
     - qkview (.qkview / .tar.gz)  -> extrai bigip.conf e bigip_base.conf de config/ e config/partitions/*/
     - diretorio                   -> procura todos os bigip.conf e bigip_base.conf recursivamente
     - arquivo .conf               -> lido diretamente
+    - modo do WAF (opcional)      -> saida de: tmsh -c "cd /; list asm policy recursive all-properties"
 
 NAT de entrada (--nat, repetivel; o tipo e detectado pelo conteudo ou informado
 como tipo:arquivo):
@@ -421,6 +422,9 @@ class F5Config:
                     self.profiles[name] = {
                         "type": toks[2], "raw": raw,
                         "certs": sorted(set(base(c) for c in find_values(items, "cert") if c != "none")),
+                        "parent": ref(kv1(items, "defaults-from"), part_of(name)),
+                        "options": listed(sub(items, "options")) if sub(items, "options") is not None else kv(items, "options"),
+                        "ciphers": kv1(items, "ciphers"), "cipher_group": ref(kv1(items, "cipher-group"), part_of(name)),
                     }
                 elif kind == "monitor" and len(toks) >= 4:
                     self.monitors[full(toks[3])] = {
@@ -455,12 +459,19 @@ class F5Config:
                 for words, ch in parse_body(body) if words and ch]
         elif t3 == ("security", "dos", "profile") and len(toks) == 4:
             self.sec_profiles[name] = "dos"
-        elif t2 == ("security", "bot-defense") and toks[2] in ("profile", "asm-profile") and len(toks) == 4:
+        elif t3 == ("security", "bot-defense", "profile") and len(toks) == 4:
             self.sec_profiles[name] = "bot"
+        elif t3 == ("security", "bot-defense", "asm-profile") and len(toks) == 4:
+            self.sec_profiles[name] = "asm"  # acompanha a politica ASM; nao e defesa contra bots
         elif t2 == ("asm", "policy"):
             items = parse_body(body)
             words = [w[0] for w, ch in items if len(w) == 1 and ch is None]
-            self.asm_policies[name] = {"raw": raw, "mode": kv1(items, "blocking-mode", ""), "inactive": "inactive" in words}
+            # 'cd /; list ... recursive' mostra 'Particao/politica', sem a barra inicial
+            name = "/" + toks[2] if "/" in toks[2] and not toks[2].startswith("/") else name
+            new = {"raw": raw, "mode": kv1(items, "blocking-mode", ""), "inactive": "inactive" in words}
+            old = self.asm_policies.get(name)
+            if not old or new["mode"] or not old["mode"]:  # o modo pode vir de um arquivo complementar
+                self.asm_policies[name] = new
         elif t2 == ("net", "route-domain"):
             items = parse_body(body)
             self.route_domains[kv1(items, "id") or base(name)] = {
@@ -470,6 +481,27 @@ class F5Config:
             self.provision[toks[2]] = kv1(parse_body(body), "level", "none")
         elif t2 == ("auth", "partition"):
             self.partition_rd[toks[2]] = kv1(parse_body(body), "default-route-domain", "0")
+
+    def old_tls(self, pname):
+        """TLS 1.0/1.1 que o perfil client-ssl nao desabilita: (versoes, cipher string ou grupo)."""
+        vals, seen, p = {}, set(), pname
+        while p in self.profiles and p not in seen:
+            seen.add(p)
+            for k in ("options", "ciphers", "cipher_group"):
+                if vals.get(k) is None:
+                    vals[k] = self.profiles[p][k]
+            p = self.profiles[p]["parent"]
+        opts, ciphers = vals.get("options") or [], (vals.get("ciphers") or "").upper()
+        if "no-tls" in opts:
+            return [], ""
+        toks = [] if vals.get("cipher_group") else [t for t in re.split(r"[:,\s]+", ciphers) if t]
+        wanted = [t for t in toks if t[0] not in "!-@"]
+        if wanted and all(re.search(r"TLSV1_[23]", t) for t in wanted):
+            return [], ""
+        left = [v for v, opt, cs in (("1.0", "no-tlsv1", "TLSV1"), ("1.1", "no-tlsv1.1", "TLSV1_1"))
+                if opt not in opts and "!" + cs not in toks and "-" + cs not in toks]
+        custom = vals.get("cipher_group") or ("" if ciphers in ("", "DEFAULT") else vals["ciphers"])
+        return left, custom
 
     @staticmethod
     def _fw_rule(name, items, part):
@@ -1178,6 +1210,7 @@ class Graph:
             self.edges.append({"source": s, "target": t, "label": label, "kind": kind})
 
 
+SEC_PROFILE_LABELS = {"dos": "DoS", "bot": "bot-defense", "asm": "interno da politica ASM"}
 BUILTIN_PROFILES = {
     "tcp": "tcp", "f5-tcp-progressive": "tcp", "f5-tcp-wan": "tcp", "f5-tcp-lan": "tcp",
     "f5-tcp-optimized": "tcp", "mptcp-mobile-optimized": "tcp", "udp": "udp", "fastL4": "fastl4",
@@ -1531,7 +1564,7 @@ class Builder:
         rows = {}
         for f in self.flows:
             rows.setdefault(f["virtual_server"], []).append(f)
-        senders = {}
+        senders, unknown = {}, set()
         for n, fs in rows.items():
             for f in fs:
                 if f["acao"] == "virtual":
@@ -1572,7 +1605,9 @@ class Builder:
                         st = "parcial"
                         gaps.append([high, "O WAF %s esta em modo transparente: registra os ataques, mas nao bloqueia." % short(p)])
                     elif not ap or not ap["mode"]:
-                        txt += " (modo de bloqueio de %s nao consta na configuracao lida)" % short(p)
+                        st = "verificar" if st == "ok" else st
+                        txt += " (nao da para saber se %s bloqueia ou so registra: o modo nao consta na configuracao lida)" % short(p)
+                        unknown.add(p)
                 if not always:
                     st = "parcial"
                     gaps.append([high, "O WAF so atua quando: %s. O restante passa sem WAF." % " OU ".join(c for _p, c in cover)])
@@ -1601,6 +1636,10 @@ class Builder:
             rdc = cfg.route_domains.get(rd, {})
             ctxs = [("global", cfg.fw_global), ("route domain " + rd, rdc),
                     ("virtual server", {"enforced": v["fw_enforced"], "staged": v["fw_staged"], "ipi": v["ipi"]})]
+            by_ip = [f for f in flows if f["acao"] == "reject" and "iRule" in f["mecanismo"]
+                     and re.search(r"IP::(remote|client)_addr", f["condicao"])]
+            also = " A iRule %s descarta parte do trafego por IP de origem, mas nao substitui a politica." % (
+                ", ".join(sorted(set(short(f["objeto"]) for f in by_ip)))) if by_ip else ""
             afm = []
             for ctx, c in ctxs:
                 for key, state in (("enforced", "aplicada"), ("staged", "staged, so registra")):
@@ -1625,7 +1664,7 @@ class Builder:
                 gaps.append(["alta" if direct else "media",
                              "Nao foi possivel conferir o AFM: %s." % why if broken
                              else "Politica AFM em staged: registra, mas nao bloqueia nada." if afm
-                             else "Sem politica AFM: o F5 nao filtra a origem nem a porta neste VS%s." % unseen])
+                             else "Sem politica AFM: nenhuma regra de firewall do F5 se aplica a este VS%s.%s" % (unseen, also)])
             else:
                 st, closed = "ok", False
                 for a in active:
@@ -1653,6 +1692,10 @@ class Builder:
                                           "do BIG-IP, que aceita no modo ADC (o padrao)."])
                 layers.append(["Firewall (AFM)", st, ", ".join("%s (%s)" % (short(a["policy"]), a["ctx"]) for a in active) + unseen])
 
+            if by_ip:
+                layers.append(["Bloqueio por iRule", "parcial", "; ".join(
+                    "%s (%s): %s quando %s" % (short(f["objeto"]), f["evento"], f["destino"], f["condicao"]) for f in by_ip)])
+
             # demais camadas
             ipi = [c.get("ipi") for _x, c in ctxs if c.get("ipi")]
             layers.append(["Reputacao de IP", "ok" if ipi else "falta", ", ".join(short(p) for p in ipi) or "nenhuma politica IP Intelligence"])
@@ -1663,12 +1706,20 @@ class Builder:
                     layers.append([title, "na", "nao se aplica: VS sem perfil HTTP"])
                 else:
                     layers.append([title, "ok" if have else "falta", ", ".join(have) or "nenhum perfil no VS"])
-            missing = [n for n, s, _t in layers[2:] if s == "falta"]
+            missing = [n for n, s, _t in layers if n in ("Reputacao de IP", "Protecao DoS", "Defesa contra bots") and s == "falta"]
             if missing and not only_redirect:
                 gaps.append(["baixa", "Sem %s neste VS." % " nem ".join(m[0].lower() + m[1:] for m in missing)])
 
             if tls_in:
                 clear = "server-ssl" not in types
+                for p, _c in v["profiles"]:
+                    if (cfg.profiles[p]["type"] if p in cfg.profiles else BUILTIN_PROFILES.get(base(p))) != "client-ssl":
+                        continue
+                    left, custom = cfg.old_tls(p)
+                    if left:
+                        gaps.append(["baixa" if custom else "media",
+                                     "O perfil %s nao desabilita TLS %s%s. Confirme com um teste de conexao."
+                                     % (short(p), " e ".join(left), "; se e aceito depende das cifras (%s)" % custom if custom else "")])
                 layers.append(["Criptografia (TLS)", "parcial" if clear else "ok",
                                "cliente ate o F5; do F5 ao servidor segue sem TLS" if clear else "cliente ate o F5 e F5 ate o servidor"])
                 if clear and any(f["acao"] in ("pool", "node") for f in flows):
@@ -1690,13 +1741,17 @@ class Builder:
 
             gaps.sort(key=lambda x: ("alta", "media", "baixa").index(x[0]))
             g.nodes[vid]["info"]["protection"] = {"layers": layers, "gaps": gaps, "afm": afm}
+        if unknown:
+            self.alerts.append("Modo de bloqueio desconhecido em %d politica(s) WAF. Gere no F5 e passe junto com o qkview: "
+                               'tmsh -c "cd /; list asm policy recursive all-properties" > waf.txt' % len(unknown))
 
     def vs_fields(self, vname, v, up):
         cfg = self.cfg
         profs, certs = [], []
         for p, ctx in v["profiles"]:
             pi = cfg.profiles.get(p)
-            ptype = pi["type"] if pi else BUILTIN_PROFILES.get(base(p), "padrao do sistema")
+            ptype = pi["type"] if pi else SEC_PROFILE_LABELS.get(
+                cfg.sec_profiles.get(p)) or BUILTIN_PROFILES.get(base(p), "padrao do sistema")
             profs.append("%s (%s%s)" % (short(p), ptype, "" if ctx == "all" else ", " + ctx))
             if pi and pi["type"] in ("client-ssl", "server-ssl"):
                 for c in pi["certs"]:
@@ -1858,7 +1913,7 @@ h1{font-size:15px;margin:0 0 4px}
 .vs .d{color:#666;font-size:11.5px;word-break:break-all}
 .tag{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:8px;margin:2px 4px 0 0;background:#eceff1;color:#455a64}
 .tag.ok{background:#e5f6e6;color:#1b5e20}
-.tag.parcial,.tag.media{background:#fff3cd;color:#7a5200}
+.tag.parcial,.tag.verificar,.tag.media{background:#fff3cd;color:#7a5200}
 .tag.falta,.tag.alta{background:#fde7e7;color:#a01818}
 #det h3{font-size:12.5px;margin:14px 0 4px}
 #det ul.gaps{margin:0;padding:0;list-style:none}
@@ -2048,7 +2103,7 @@ a{color:#1a73e8}
     return Array.from(out);
   }
 
-  const ST = {ok: 'ok', parcial: 'parcial', falta: 'ausente', na: 'n/a'};
+  const ST = {ok: 'ok', parcial: 'parcial', falta: 'ausente', verificar: 'verificar', na: 'n/a'};
   const tag = (cls, txt) => '<span class="tag ' + cls + '">' + esc(txt) + '</span>';
 
   function rulesHtml(rules) {
