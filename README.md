@@ -98,17 +98,19 @@ Objetos interpretados: `ltm virtual`, `pool`, `node`, `policy`, `rule` (iRules),
 
 > **Como obter:** gere o qkview pela GUI (*System › Support › New Support Snapshot*) ou via `tmsh`/`qkview`. Alternativamente, copie `/config/bigip.conf`, `/config/bigip_base.conf` (route domains e módulos provisionados) e `/config/partitions/*/bigip.conf` do equipamento.
 
-**Modo de bloqueio do WAF (opcional).** O `bigip.conf` normalmente não informa se cada política ASM bloqueia ou só registra; o VS aparece então como "WAF verificar". Para completar, gere em cada BIG-IP, no bash (o comando percorre todas as partições):
+**Modo de bloqueio do WAF (opcional).** O `bigip.conf` normalmente não informa se cada política ASM bloqueia ou só registra; o VS aparece então como "WAF verificar". Para completar, consulte a API local de cada BIG-IP, no bash como root (deve listar todas as partições):
 
 ```bash
-for p in $(tmsh -q list auth partition one-line | awk '{print $3}'); do tmsh -q -c "cd /$p; list asm policy all-properties" | sed "s#^asm policy \([^/]\)#asm policy /$p/\1#"; done > /var/tmp/waf.txt
+curl -sku admin: 'http://localhost:8100/mgmt/tm/asm/policies?$select=fullPath,enforcementMode,active' > /var/tmp/waf.json
 ```
 
 E passe o arquivo junto com o qkview do mesmo equipamento:
 
 ```bash
-python f5flow.py cliente.qkview waf.txt -o fluxo.html
+python f5flow.py cliente.qkview waf.json -o fluxo.html
 ```
+
+A saída de texto de `tmsh list asm policy all-properties` também é aceita, mas pode trazer só a partição atual.
 
 ### 3.2 NAT de entrada — `--nat` (opcional)
 

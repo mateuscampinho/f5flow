@@ -134,7 +134,7 @@ class QkviewReal(unittest.TestCase):
     def test_modo_do_waf_desconhecido_nao_e_ok(self):
         b = build(vs(USE_L7), l7(WAF_ALL), "asm policy /Common/w {\n active\n encoding utf-8\n}\n")
         self.assertEqual(layer(protection(b), "WAF")[1], "verificar")
-        self.assertTrue([a for a in b.alerts if "waf.txt" in a])
+        self.assertTrue([a for a in b.alerts if "waf.json" in a])
 
     def test_modo_do_waf_em_arquivo_complementar(self):
         curto = "asm policy /App/w {\n active\n encoding utf-8\n}\n"
@@ -149,6 +149,22 @@ class QkviewReal(unittest.TestCase):
         bloco = "asm policy %s {\n active\n blocking-mode %s\n description none\n}\n"
         cfg.load("waf.txt", bloco % ("/Common/w", "enabled") + bloco % ("/App/w", "disabled"))
         self.assertEqual({n: p["mode"] for n, p in cfg.asm_policies.items()}, {"/Common/w": "enabled", "/App/w": "disabled"})
+
+    def test_complemento_so_com_o_modo_mantem_politica_inativa(self):
+        curto = "asm policy /App/w {\n encoding utf-8\n inactive\n}\n"
+        modo = "asm policy /App/w {\n    blocking-mode enabled\n}\n"
+        for confs in ((curto, modo), (modo, curto)):
+            cfg = f5flow.F5Config()
+            for c in confs:
+                cfg.load("x", c)
+            self.assertEqual((cfg.asm_policies["/App/w"]["mode"], cfg.asm_policies["/App/w"]["inactive"]), ("enabled", True))
+
+    def test_modo_do_waf_pela_api_rest(self):
+        cfg = f5flow.F5Config()
+        cfg.load("waf.json", '{"items": [{"fullPath": "/App/a", "enforcementMode": "blocking", "active": true},'
+                             ' {"fullPath": "/Lab/b", "enforcementMode": "transparent", "active": false}, {"fullPath": "/Lab/c"}]}')
+        self.assertEqual({n: (p["mode"], p["inactive"]) for n, p in cfg.asm_policies.items()},
+                         {"/App/a": ("enabled", False), "/Lab/b": ("disabled", True), "/Lab/c": ("", False)})
 
     def test_asm_profile_nao_e_defesa_contra_bots(self):
         prof = "/Common/http { }\n/Common/ASM_w { }"

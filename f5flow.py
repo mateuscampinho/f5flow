@@ -28,7 +28,7 @@ Entradas do F5 (podem ser combinadas, varios arquivos):
     - qkview (.qkview / .tar.gz)  -> extrai bigip.conf e bigip_base.conf de config/ e config/partitions/*/
     - diretorio                   -> procura todos os bigip.conf e bigip_base.conf recursivamente
     - arquivo .conf               -> lido diretamente
-    - modo do WAF (opcional)      -> saida de "list asm policy all-properties" de cada particao (ver README, 3.1)
+    - modo do WAF (opcional)      -> JSON de /mgmt/tm/asm/policies (ver README, 3.1)
 
 NAT de entrada (--nat, repetivel; o tipo e detectado pelo conteudo ou informado
 como tipo:arquivo):
@@ -383,6 +383,12 @@ class F5Config:
     # -- carga -------------------------------------------------------------
     def load(self, label, text):
         self.sources.append(label)
+        if text.lstrip("\ufeff \r\n\t").startswith("{"):
+            try:
+                self.load_asm_json(text.lstrip("\ufeff"))
+            except (ValueError, AttributeError) as exc:
+                print("aviso: %s nao e uma resposta JSON valida da API do ASM: %s" % (label, exc), file=sys.stderr)
+            return
         for header, body in split_objects(text):
             toks = header_tokens(header)
             if len(toks) < 3:
@@ -468,10 +474,8 @@ class F5Config:
             words = [w[0] for w, ch in items if len(w) == 1 and ch is None]
             # listagem recursiva a partir de / mostra 'Particao/politica', sem a barra inicial
             name = "/" + toks[2] if "/" in toks[2] and not toks[2].startswith("/") else name
-            new = {"raw": raw, "mode": kv1(items, "blocking-mode", ""), "inactive": "inactive" in words}
-            old = self.asm_policies.get(name)
-            if not old or new["mode"] or not old["mode"]:  # o modo pode vir de um arquivo complementar
-                self.asm_policies[name] = new
+            self._asm(name, raw, kv1(items, "blocking-mode", ""),
+                      "inactive" in words if {"active", "inactive"} & set(words) else None)
         elif t2 == ("net", "route-domain"):
             items = parse_body(body)
             self.route_domains[kv1(items, "id") or base(name)] = {
@@ -481,6 +485,21 @@ class F5Config:
             self.provision[toks[2]] = kv1(parse_body(body), "level", "none")
         elif t2 == ("auth", "partition"):
             self.partition_rd[toks[2]] = kv1(parse_body(body), "default-route-domain", "0")
+
+    def _asm(self, name, raw, mode, inactive):
+        """Junta o que cada fonte (qkview, arquivo complementar) informa sobre a politica ASM."""
+        p = self.asm_policies.setdefault(name, {"raw": raw, "mode": "", "inactive": False})
+        p["mode"] = mode or p["mode"]
+        p["inactive"] = p["inactive"] if inactive is None else inactive
+        p["raw"] = max(p["raw"], raw, key=len)
+
+    def load_asm_json(self, text):
+        """Resposta da API REST /mgmt/tm/asm/policies."""
+        for it in json.loads(text).get("items", []):
+            if it.get("fullPath"):
+                raw = "\n".join("%s: %s" % (k, it[k]) for k in ("fullPath", "enforcementMode", "active") if k in it)
+                self._asm(it["fullPath"], raw, {"blocking": "enabled", "transparent": "disabled"}.get(it.get("enforcementMode"), ""),
+                          not it["active"] if "active" in it else None)
 
     def old_tls(self, pname):
         """TLS 1.0/1.1 que o perfil client-ssl nao desabilita: (versoes, cipher string ou grupo)."""
@@ -1742,7 +1761,7 @@ class Builder:
             gaps.sort(key=lambda x: ("alta", "media", "baixa").index(x[0]))
             g.nodes[vid]["info"]["protection"] = {"layers": layers, "gaps": gaps, "afm": afm}
         if unknown:
-            self.alerts.append("Modo de bloqueio desconhecido em %d politica(s) WAF: %s. Gere o waf.txt no F5 (README, secao 3.1) "
+            self.alerts.append("Modo de bloqueio desconhecido em %d politica(s) WAF: %s. Gere o waf.json no F5 (README, secao 3.1) "
                                "e passe junto com o qkview." % (len(unknown), ", ".join(sorted(short(p) for p in unknown))))
 
     def vs_fields(self, vname, v, up):
