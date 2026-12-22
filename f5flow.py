@@ -1670,37 +1670,96 @@ def config_lines(header, body):
     return out
 
 
-def compare(a, b):
-    """Diferencas entre dois F5Config: so em um, diferentes e diferentes apenas nos IPs."""
-    groups = []
+def compare_objects(a, b):
+    """{(tipo tmsh, nome): {title, status, a, b, ip}}; status: igual, ip, dif, soA ou soB."""
+    out = {}
     for title, prefixes in COMPARE:
-        pick = lambda cfg: {k: v for k, v in cfg.objects.items() if any(k[0] == p or k[0].startswith(p + " ") for p in prefixes)}
-        oa, ob = pick(a), pick(b)
-        name = lambda k: "%s (%s)" % (short(k[1]), k[0].split(" ", 1)[1]) if len(set(x[0] for x in list(oa) + list(ob))) > 1 else short(k[1])
-        diff, only_ip, same = [], [], 0
-        for k in sorted(set(oa) & set(ob), key=lambda k: k[1]):
-            la, lb = Counter(config_lines(k[0], oa[k])), Counter(config_lines(k[0], ob[k]))
-            left, right = list((la - lb).elements()), list((lb - la).elements())
-            if not left and not right:
-                same += 1
+        for k in sorted(set(a.objects) | set(b.objects), key=lambda k: (k[1], k[0])):
+            if not any(k[0] == p or k[0].startswith(p + " ") for p in prefixes):
                 continue
-            ips, masked = [], {}
+            row = out[k] = {"title": title, "status": "soA" if k not in b.objects else "soB" if k not in a.objects else "igual", "a": [], "b": [], "ip": []}
+            if row["status"] != "igual":
+                continue
+            la, lb = (Counter(config_lines(k[0], c.objects[k]) + (["modo do WAF: " + asm_mode(c.asm_policies.get(k[1], {}))] if k[0] == "asm policy" else []))
+                      for c in (a, b))
+            left, right, masked = list((la - lb).elements()), list((lb - la).elements()), {}
             for line in right:
                 masked.setdefault(RE_ANY_IP.sub("<IP>", line), []).append(line)
-            rest = []
             for line in left:
                 twin = masked.get(RE_ANY_IP.sub("<IP>", line))
                 if twin and RE_ANY_IP.search(line):
-                    ips.append([line, twin.pop(0)])
+                    row["ip"].append([line, twin.pop(0)])
                 else:
-                    rest.append(line)
-            right = [x for xs in masked.values() for x in xs]
-            row = {"name": name(k), "a": rest, "b": right, "ip": ips}
-            (diff if rest or right else only_ip).append(row)
-        groups.append({"title": title, "onlyA": [name(k) for k in sorted(set(oa) - set(ob), key=lambda k: k[1])],
-                       "onlyB": [name(k) for k in sorted(set(ob) - set(oa), key=lambda k: k[1])],
-                       "diff": diff, "ip": only_ip, "same": same})
+                    row["a"].append(line)
+            row["b"] = [x for xs in masked.values() for x in xs]
+            row["status"] = "dif" if row["a"] or row["b"] else "ip" if row["ip"] else "igual"
+    return out
+
+
+def compare(a, b):
+    """Diferencas entre dois F5Config: so em um, diferentes e diferentes apenas nos IPs."""
+    groups, objects = [], compare_objects(a, b)
+    for title, _prefixes in COMPARE:
+        mine = {k: r for k, r in objects.items() if r["title"] == title}
+        kinds = set(k[0] for k in mine)
+        pick = lambda st: [("%s (%s)" % (short(k[1]), k[0].split(" ", 1)[1]) if len(kinds) > 1 else short(k[1]), r) for k, r in mine.items() if r["status"] == st]
+        rows = lambda st: [{"name": n, "a": r["a"], "b": r["b"], "ip": r["ip"]} for n, r in pick(st)]
+        groups.append({"title": title, "onlyA": [n for n, _r in pick("soA")], "onlyB": [n for n, _r in pick("soB")],
+                       "diff": rows("dif"), "ip": rows("ip"), "same": len(pick("igual"))})
     return groups
+
+
+REFERS = {  # que tipos de objeto cada tipo pode citar no proprio corpo
+    "ltm virtual": ("ltm pool", "ltm rule", "ltm policy", "ltm profile", "ltm persistence", "ltm snatpool", "security"),
+    "ltm pool": ("ltm monitor",), "ltm policy": ("ltm pool", "asm policy"), "ltm profile": ("ltm profile",),
+    "ltm monitor": ("ltm monitor",), "ltm persistence": ("ltm persistence",), "security firewall policy": ("security firewall rule-list",),
+    "ltm rule": ("ltm pool", "ltm data-group", "asm policy"),
+}
+
+
+def used_objects(cfg, vname):
+    """Objetos de que o VS depende, direta ou indiretamente (sem entrar em outros VSs)."""
+    names = {}
+    for k in cfg.objects:
+        names.setdefault(k[1], []).append(k)
+    todo, seen = [("ltm virtual", vname)], []
+    while todo:
+        k = todo.pop(0)
+        if k in seen or k not in cfg.objects:
+            continue
+        seen.append(k)
+        allowed = next((v for p, v in REFERS.items() if k[0] == p or k[0].startswith(p + " ")), ())
+        code = k[0] == "ltm rule"
+        for word in dict.fromkeys(re.findall(r"[^\s{}\"\[\];]+", cfg.objects[k])):
+            part = part_of(k[1] if code else vname)
+            for full_name in dict.fromkeys((full(word, part), full(word))):
+                hits = [x for x in names.get(full_name, ()) if x[0].startswith(allowed)] if allowed else []
+                todo += hits
+                if hits:
+                    break
+    return seen[1:]
+
+
+def compare_vs(ba, bb):
+    """Situacao de cada VS nos dois equipamentos, contando os objetos que ele usa."""
+    objects = compare_objects(ba.cfg, bb.cfg)
+    text = lambda k: "|".join(k)
+    out = []
+    for vname in sorted(set(ba.cfg.virtuals) | set(bb.cfg.virtuals)):
+        me = ("ltm virtual", vname)
+        used = list(dict.fromkeys(k for b in (ba, bb) for k in used_objects(b.cfg, vname)))
+        st = objects[me]["status"] if me in objects else "dif"
+        prot = [b.g.nodes["vs:" + vname]["info"]["protection"]["layers"] if vname in b.cfg.virtuals else [] for b in (ba, bb)]
+        if st in ("igual", "ip"):
+            sts = {objects[k]["status"] for k in used}
+            plain = [[(l[0], l[1]) for l in p] for p in prot]
+            st = "dif" if sts & {"dif", "soA", "soB"} or plain[0] != plain[1] else "ip" if "ip" in sts or st == "ip" else "igual"
+        out.append({"id": "vs:" + vname, "status": st, "objects": [text(me)] + [text(k) for k in used]})
+    prefixes = {"ltm rule": "irule:", "ltm pool": "pool:", "ltm policy": "pol:", "asm policy": "waf:", "security firewall policy": "afm:",
+                "security ip-intelligence policy": "ipi:", "ltm virtual": "vs:"}
+    return {"vs": out, "objects": {text(k): dict(r, kind=k[0].split(" ", 1)[1] if k[0] != "asm policy" else "politica WAF", name=short(k[1]))
+                                   for k, r in objects.items() if r["status"] != "igual" or any(text(k) in v["objects"] for v in out)},
+            "nodes": {prefixes[k[0]] + k[1]: text(k) for k in objects if k[0] in prefixes}}
 
 
 # ---------------------------------------------------------------------------
@@ -2815,6 +2874,26 @@ h1{font-size:15px;margin:0 0 4px}
 #cmp table{border-collapse:collapse;width:100%;font-size:12px;margin:6px 0}
 #cmp td,#cmp th{border:1px solid #e5e7eb;padding:5px 7px;vertical-align:top;text-align:left;word-break:break-word}
 #cmp table.dif td{width:50%;font:11.5px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap}
+.st{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:8px;margin:2px 4px 0 0;font-weight:600}
+.st.igual{background:#e5f6e6;color:#1b5e20}.st.ip{background:#dbeafe;color:#1e40af}.st.dif{background:#ffe0b2;color:#8a3c00}
+.st.soA,.st.soB{background:#eadcf8;color:#5b1a8b}
+#duo{display:none;flex:1;min-height:0;grid-template-columns:1fr 1fr}
+#duo.on{display:grid}
+#duo.tb{grid-template-columns:1fr;grid-template-rows:1fr 1fr}
+#duo section{display:flex;flex-direction:column;min-width:0;min-height:0}
+#duo section+section{border-left:2px solid #ccc}
+#duo.tb section+section{border-left:0;border-top:2px solid #ccc}
+#duo .cap{padding:4px 10px;background:#f5f7fa;border-bottom:1px solid #ddd;font-size:12px}
+#duo .cv{position:relative;flex:1;min-height:0}
+#duo .no{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#888;font-size:14px;z-index:2;pointer-events:none}
+#modes{display:none;gap:0}#modes.on{display:flex}
+#modes button{border-radius:0;margin-left:-1px}#modes button.on{background:#1a73e8;border-color:#1a73e8;color:#fff}
+#det table.dif{table-layout:fixed}
+#det table.dif td,#det table.dif td:first-child{width:50%;white-space:pre-wrap;color:inherit;font:11px/1.4 ui-monospace,Consolas,monospace;border:1px solid #e5e7eb;overflow-wrap:anywhere}
+#det table.lado td,#det table.lado td:first-child{white-space:normal;width:auto;color:inherit}
+#det table.lado{table-layout:fixed}
+#det table.lado td:first-child{width:24%;overflow-wrap:break-word}
+#det tr.mud td{background:#fff6ea}
 .vs.off .n{color:#999;text-decoration:line-through}
 #alerts{border-top:1px solid #eee;max-height:32%;overflow:auto;padding:8px 12px;font-size:12px}
 #alerts ul{margin:0;padding-left:16px}
@@ -2854,6 +2933,7 @@ a{color:#1a73e8}
       <label>Direcao <select id="optDir"><option value="LR">esq. &rarr; dir.</option><option value="TB">cima &darr; baixo</option></select></label>
     </div>
   </header>
+  <div class="opts" id="cmpFilter" style="display:none;padding:0 12px 6px">Mostrar <select id="optSt"><option value="">todos</option><option value="x">com diferenca</option><option value="dif">diferentes</option><option value="ip">so no IP</option><option value="so">so em um equipamento</option><option value="igual">iguais</option></select></div>
   <div id="list"></div>
   <div id="alerts"></div>
 </aside>
@@ -2862,9 +2942,13 @@ a{color:#1a73e8}
     <button id="btnAll" title="Mostra todos os virtual servers de uma vez">Ver todos</button>
     <button id="btnFit">Ajustar</button>
     <button id="btnPng">Exportar PNG</button>
-    <button id="btnCmp" style="display:none">Comparar equipamentos</button>
+    <div id="modes"><button data-mode="resumo">Resumo</button><button data-mode="lado">Lado a lado</button><button data-mode="a">So o A</button><button data-mode="b">So o B</button></div>
   </div>
   <div id="cy"></div>
+  <div id="duo">
+    <section><div class="cap" id="capL"></div><div class="cv"><div id="cyL" style="position:absolute;inset:0"></div><div class="no" id="noL"></div></div></section>
+    <section><div class="cap" id="capR"></div><div class="cv"><div id="cyR" style="position:absolute;inset:0"></div><div class="no" id="noR"></div></div></section>
+  </div>
   <div id="cmp"></div>
   <div id="empty">Selecione um virtual server a esquerda</div>
   <div id="legend"></div>
@@ -2876,15 +2960,22 @@ a{color:#1a73e8}
   if (window.cytoscapeDagre) cytoscape.use(cytoscapeDagre);
   const $ = s => document.querySelector(s);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
-  const N = new Map(DATA.nodes.map(n => [n.id, n]));
-  const OUT = new Map(), IN = new Map();
-  DATA.edges.forEach((e, i) => {
-    e.id = 'e' + i;
-    if (!OUT.has(e.source)) OUT.set(e.source, []);
-    if (!IN.has(e.target)) IN.set(e.target, []);
-    OUT.get(e.source).push(e);
-    IN.get(e.target).push(e);
-  });
+  // um indice por equipamento; use() escolhe qual deles as funcoes abaixo consultam
+  const index = d => {
+    const N = new Map(d.nodes.map(n => [n.id, n])), OUT = new Map(), IN = new Map();
+    d.edges.forEach((e, i) => {
+      e.id = 'e' + i;
+      if (!OUT.has(e.source)) OUT.set(e.source, []);
+      if (!IN.has(e.target)) IN.set(e.target, []);
+      OUT.get(e.source).push(e);
+      IN.get(e.target).push(e);
+    });
+    return {data: d, N: N, OUT: OUT, IN: IN};
+  };
+  const CMP = DATA.compare, DEV = {a: index(DATA), b: DATA.other ? index(DATA.other) : null};
+  let D, N, OUT, IN;
+  const use = k => { D = DEV[k].data; N = DEV[k].N; OUT = DEV[k].OUT; IN = DEV[k].IN; };
+  use('a');
   const TYPES = {
     fqdn: ['FQDN', '#efe7ff', '#7c4dff', 'round-rectangle'],
     internet: ['Internet', '#eceff1', '#455a64', 'ellipse'],
@@ -2928,10 +3019,13 @@ a{color:#1a73e8}
     {selector: 'edge[kind = "afm"], edge[kind = "staged"]', style: {'line-color': '#00838f', 'target-arrow-color': '#00838f'}},
     {selector: 'edge[kind = "staged"]', style: {'line-style': 'dashed'}},
     {selector: 'edge[kind = "seq"]', style: {'width': 3.5, 'line-color': '#1a73e8', 'target-arrow-color': '#1a73e8', 'arrow-scale': 1.3}},
+    ...[['dif', '#fb8c00'], ['ip', '#4a90e2'], ['so', '#8e24aa']].map(v => ({selector: 'node[st = "' + v[0] + '"]', style: {'underlay-color': v[1], 'underlay-opacity': 0.38, 'underlay-padding': 9}})),
     {selector: '.faded', style: {'opacity': 0.18}}
   ];
-  const cy = cytoscape({container: $('#cy'), style: style, autounselectify: true, wheelSensitivity: 0.25, minZoom: 0.03, maxZoom: 3});
-  let current = null;
+  const canvas = sel => cytoscape({container: $(sel), style: style, autounselectify: true, wheelSensitivity: 0.25, minZoom: 0.03, maxZoom: 3});
+  const cy = canvas('#cy');
+  let duo = null;
+  let current = null, mode = CMP ? 'resumo' : 'a';
   const isUp = t => t === 'fw' || t === 'fqdn' || t === 'internet';
   const opts = () => ({members: $('#optMembers').checked, up: $('#optUp').checked, dir: $('#optDir').value});
 
@@ -2987,7 +3081,7 @@ a{color:#1a73e8}
     };
     const vs = mk(id);
     const steps = vs.info.steps.map(s => {
-      const st = mk(s.node, {label: s.label, w: s.w, h: s.h, type: s.type});
+      const st = mk(s.node, {label: s.label, w: s.w, h: s.h, type: s.type, event: s.event, title: s.title});
       const conds = new Map();
       s.branches.forEach(b => {
         let parent = st;
@@ -3006,38 +3100,55 @@ a{color:#1a73e8}
   // o que segue pela seta principal depois de um passo com ramos que encerram
   const SEQ = {'': '', some: 'so segue quem nao\ncaiu em FIM', all: 'requisicao encerrada: so as\niRules restantes ainda rodam'};
 
-  function renderFlow(id, o) {
-    const t = flowTree(id, o), lr = o.dir === 'LR', els = [], colW = [];
-    const deep = n => lr ? n.w : n.h, side = n => lr ? n.h : n.w;  // eixo da profundidade / eixo do empilhamento
-    const GAP = 16, STEP = 62, COL = lr ? 95 : 60;
-    const measure = (n, d) => { colW[d] = Math.max(colW[d] || 0, deep(n)); n.kids.forEach(c => measure(c, d + 1)); };
-    t.steps.forEach(s => measure(s, 0));
-    const colX = []; let x = 0;
-    colW.forEach((w, d) => { colX[d] = x + w / 2; x += w + COL; });
-    const node = (n, dx, sy) => els.push({group: 'nodes', data: {id: n.id, ref: n.ref, label: n.label, type: n.type, w: n.w, h: n.h}, position: lr ? {x: dx, y: sy} : {x: sy, y: dx}});
-    const edge = (a, b, label, kind) => els.push({group: 'edges', data: {id: 'ed' + els.length, source: a, target: b, label: label || '', kind: kind || ''}});
-    function place(n, d, top, first) {
-      let y = top;
-      const pos = [];
-      n.kids.forEach(c => { const r = place(c, d + 1, y, false); pos.push(r.c); y = r.end + GAP; });
-      const end = Math.max(y - GAP, top + side(n));
-      const c = first || !pos.length ? top + side(n) / 2 : Math.max(top + side(n) / 2, (pos[0] + pos[pos.length - 1]) / 2);
-      node(n, colX[d], c);
-      n.kids.forEach(ch => edge(n.id, ch.id, ch.elabel, ch.ekind));
-      return {c: c, end: Math.max(end, c + side(n) / 2)};
-    }
-    let y = 0, y0 = 0, prev = null;
-    t.steps.forEach((s, i) => {
-      const r = place(s, 0, y, true);
-      if (i) edge(prev.id, s.id, SEQ[prev.ends], 'seq'); else y0 = r.c;
-      prev = s;
-      y = r.end + STEP;
+  const GAP = 16, STEP = 62;
+  const axis = o => {
+    const lr = o.dir === 'LR';
+    return {lr: lr, deep: n => lr ? n.w : n.h, side: n => lr ? n.h : n.w, COL: lr ? 95 : 60};  // eixo da profundidade / do empilhamento
+  };
+  // Posiciona n e seus ramos a partir de top; sem 'out', so mede.
+  function place(n, d, top, first, ax, colX, out) {
+    let y = top;
+    const pos = [];
+    n.kids.forEach(c => { const r = place(c, d + 1, y, false, ax, colX, out); pos.push(r.c); y = r.end + GAP; });
+    const end = Math.max(y - GAP, top + ax.side(n));
+    const c = first || !pos.length ? top + ax.side(n) / 2 : Math.max(top + ax.side(n) / 2, (pos[0] + pos[pos.length - 1]) / 2);
+    if (out) { out.node(n, colX[d], c); n.kids.forEach(ch => out.edge(n.id, ch.id, ch.elabel, ch.ekind)); }
+    return {c: c, end: Math.max(end, c + ax.side(n) / 2)};
+  }
+
+  // Linhas de passos de um ou dois fluxos: mesma altura e mesmas colunas para os dois lados.
+  function gridFor(rows, o) {
+    const ax = axis(o), colW = [], colX = [], tops = [];
+    const measure = (n, d) => { colW[d] = Math.max(colW[d] || 0, ax.deep(n)); n.kids.forEach(c => measure(c, d + 1)); };
+    rows.forEach(r => r.forEach(s => s && measure(s, 0)));
+    let x = 0, y = 0;
+    colW.forEach((w, d) => { colX[d] = x + w / 2; x += w + ax.COL; });
+    rows.forEach((r, i) => {
+      tops[i] = y;
+      y = Math.max.apply(null, r.map(s => s ? place(s, 0, y, true, ax, colX).end : 0)) + STEP;
     });
-    let vx = t.steps.length ? -(COL + deep(t.vs) / 2) : 0;
-    node(t.vs, vx, y0);
-    if (t.steps.length) edge(t.vs.id, t.steps[0].id, '', 'seq');
+    return {ax: ax, colX: colX, tops: tops};
+  }
+
+  function drawFlow(cv, id, t, steps, grid, o) {
+    const ax = grid.ax, lr = ax.lr, els = [];
+    const out = {
+      node: (n, dx, sy) => els.push({group: 'nodes', data: {id: n.id, ref: n.ref, label: n.label, type: n.type, w: n.w, h: n.h, st: n.st || ''}, position: lr ? {x: dx, y: sy} : {x: sy, y: dx}}),
+      edge: (a, b, label, kind) => els.push({group: 'edges', data: {id: 'ed' + els.length, source: a, target: b, label: label || '', kind: kind || ''}})
+    };
+    let y0 = 0, prev = null;
+    steps.forEach((s, i) => {
+      if (!s) return;
+      const r = place(s, 0, grid.tops[i], true, ax, grid.colX, out);
+      if (prev) out.edge(prev.id, s.id, SEQ[prev.ends], 'seq'); else y0 = r.c;
+      prev = s;
+    });
+    const firstStep = steps.find(s => s);
+    let vx = firstStep ? -(ax.COL + ax.deep(t.vs) / 2) : 0;
+    out.node(t.vs, vx, y0);
+    if (firstStep) out.edge(t.vs.id, firstStep.id, '', 'seq');
     if (o.up) {
-      let level = [[id, t.vs.id]], half = deep(t.vs) / 2;
+      let level = [[id, t.vs.id]], half = ax.deep(t.vs) / 2;
       const made = new Map([[id, t.vs.id]]);
       for (let l = 0; l < 2 && level.length; l++) {
         const next = [], links = [];
@@ -3048,18 +3159,160 @@ a{color:#1a73e8}
           links.push([made.get(s.id), p[1], e.label]);
         }));
         if (!next.length) break;
-        const wide = Math.max.apply(null, next.map(deep)), total = next.reduce((a, n) => a + side(n) + GAP, -GAP);
-        vx -= half + COL + wide / 2; half = wide / 2;
+        const wide = Math.max.apply(null, next.map(ax.deep)), total = next.reduce((a, n) => a + ax.side(n) + GAP, -GAP);
+        vx -= half + ax.COL + wide / 2; half = wide / 2;
         let u = y0 - total / 2;
-        next.forEach(n => { node(Object.assign({}, n, {id: made.get(n.id), ref: n.id}), vx, u + side(n) / 2); u += side(n) + GAP; });
-        links.forEach(k => edge(k[0], k[1], k[2], 'up'));
+        next.forEach(n => { out.node(Object.assign({}, n, {id: made.get(n.id), ref: n.id}), vx, u + ax.side(n) / 2); u += ax.side(n) + GAP; });
+        links.forEach(k => out.edge(k[0], k[1], k[2], 'up'));
         level = next.map(n => [n.id, made.get(n.id)]);
       }
     }
-    cy.elements().remove();
-    cy.add(els);
+    cv.elements().remove();
+    cv.add(els);
+    cv.layout({name: 'preset', fit: true, padding: 30}).run();
+  }
+
+  function renderFlow(id, o) {
+    const t = flowTree(id, o);
     $('#empty').style.display = 'none';
-    cy.layout({name: 'preset', fit: true, padding: 30}).run();
+    drawFlow(cy, id, t, t.steps, gridFor(t.steps.map(s => [s]), o), o);
+  }
+
+  // ---- comparacao lado a lado ----
+  const RE_IP = /(?:\d{1,3}\.){3}\d{1,3}(?:%\d+)?/g;
+  const plain = n => n.type + '|' + n.label.replace(/^\d+\. /, '').replace(/passo \d+/, '').replace(/\s+/g, '');
+  const noIp = n => plain(n).replace(RE_IP, '<IP>');
+  const worst = (a, b) => ['', 'ip', 'dif', 'so'].indexOf(a) > ['', 'ip', 'dif', 'so'].indexOf(b) ? a : b;
+  const objOf = ref => CMP && CMP.objects[CMP.nodes[ref]];
+  const all = (n, st) => { n.st = st; n.kids.forEach(c => all(c, st)); };
+  function markPair(a, b) {
+    let st = plain(a) === plain(b) ? '' : noIp(a) === noIp(b) ? 'ip' : 'dif';
+    const ob = a.ref === b.ref && objOf(a.ref);
+    if (ob) st = worst(st, {dif: 'dif', ip: 'ip'}[ob.status] || '');
+    a.st = b.st = st;
+    const left = a.kids.slice(), right = b.kids.slice();
+    [(x, y) => plain(x) === plain(y) && noIpDeep(x) === noIpDeep(y), (x, y) => plain(x) === plain(y), (x, y) => noIp(x) === noIp(y), (x, y) => x.type === y.type && x.ref === y.ref,
+      (x, y) => x.type === y.type && x.type !== 'member'].forEach(same => {
+      left.slice().forEach(x => {
+        const y = right.find(z => same(x, z));
+        if (y) { markPair(x, y); left.splice(left.indexOf(x), 1); right.splice(right.indexOf(y), 1); }
+      });
+    });
+    left.concat(right).forEach(n => all(n, 'so'));
+  }
+  const noIpDeep = n => noIp(n) + '(' + n.kids.map(noIpDeep).join() + ')';
+
+  // Alinha os passos dos dois fluxos (maior sequencia comum) e marca o que difere.
+  function alignSteps(A, B) {
+    const key = s => s.event + (/^(iRule|LTM policy) /.test(s.title) ? '|' + s.title : ''), rows = [];
+    const L = Array.from({length: A.length + 1}, () => new Array(B.length + 1).fill(0));
+    for (let i = A.length - 1; i >= 0; i--) for (let j = B.length - 1; j >= 0; j--)
+      L[i][j] = key(A[i]) === key(B[j]) ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    let i = 0, j = 0;
+    while (i < A.length || j < B.length) {
+      if (i < A.length && j < B.length && key(A[i]) === key(B[j])) { markPair(A[i], B[j]); rows.push([A[i++], B[j++]]); }
+      else if (j >= B.length || (i < A.length && L[i + 1][j] >= L[i][j + 1])) rows.push([A[i++], null]);
+      else rows.push([null, B[j++]]);
+    }
+    rows.forEach(r => {  // sem par na mesma posicao: ou mudou de ordem, ou so existe em um lado
+      const s = r[0] || r[1];
+      if (r[0] && r[1]) return;
+      const moved = rows.some(q => q !== r && !(q[0] && q[1]) && (r[0] ? q[1] : q[0]) && key(r[0] ? q[1] : q[0]) === key(s));
+      all(s, moved ? 'dif' : 'so');
+    });
+    return rows;
+  }
+
+  const inDev = (k, id) => DEV[k].data.vsList.find(v => v.id === id);
+  // mesmo IP:porta com outro nome no outro equipamento
+  const twin = (k, id) => { const v = inDev(k, id); return v && DEV[k === 'a' ? 'b' : 'a'].data.vsList.find(w => w.dest === v.dest && w.id !== id); };
+  const twinText = (k, id) => { const w = twin(k, id); return w ? 'mesmo IP e porta de ' + w.name + ', em ' + (k === 'a' ? 'B' : 'A') : ''; };
+  function renderDuo(id, o) {
+    if (!duo) {
+      duo = {a: canvas('#cyL'), b: canvas('#cyR')};
+      let busy = false;  // mover ou aproximar um lado acompanha o outro
+      const follow = (x, y) => x.on('pan zoom', () => {
+        if (busy) return;
+        busy = true; y.viewport({zoom: x.zoom(), pan: x.pan()}); busy = false;
+      });
+      follow(duo.a, duo.b); follow(duo.b, duo.a);
+      ['a', 'b'].forEach(k => {
+        duo[k].on('tap', 'node', ev => { use(k); showDetails(ev.target.data('ref')); });
+        duo[k].on('tap', ev => { if (ev.target === duo[k]) $('#det').innerHTML = vsCompareHtml(current); });
+      });
+    }
+    const t = {}, has = {};
+    $('#duo').classList.toggle('tb', o.dir === 'TB');  // fluxo na horizontal: um equipamento sobre o outro
+    ['a', 'b'].forEach(k => {
+      const v = inDev(k, id), side = k === 'a' ? 'L' : 'R', host = DEV[k].data.meta.ident;
+      has[k] = !!v;
+      $('#cap' + side).innerHTML = '<b>' + k.toUpperCase() + '</b> \u00b7 ' + esc(/^nao informado/.test(host[0][1]) ? host[3][1] : host[0][1]) + (v ? ' \u00b7 ' + esc(v.dest) + (v.disabled ? ' (desabilitado)' : '') : '');
+      $('#no' + side).textContent = v ? '' : 'Este VS nao existe no equipamento ' + k.toUpperCase() + (twin(k === 'a' ? 'b' : 'a', id) ? ' (' + twinText(k === 'a' ? 'b' : 'a', id) + ')' : '');
+      use(k);
+      t[k] = v ? flowTree(id, o) : null;
+      duo[k].elements().remove();
+    });
+    if (has.a && has.b) { const vs = [t.a.vs, t.b.vs]; vs[0].kids = []; vs[1].kids = []; markPair(vs[0], vs[1]); }
+    const rows = has.a && has.b ? alignSteps(t.a.steps, t.b.steps) : (t.a || t.b).steps.map(s => has.a ? [s, null] : [null, s]);
+    const grid = gridFor(rows, o);
+    ['a', 'b'].forEach((k, i) => {
+      duo[k].resize();
+      if (!has[k]) return;
+      use(k);
+      drawFlow(duo[k], id, t[k], rows.map(r => r[i]), grid, o);
+    });
+    fitDuo();
+    use('a');
+  }
+
+  // enquadra os dois desenhos com o mesmo zoom e o mesmo ponto de origem
+  function fitDuo() {
+    const bbs = ['a', 'b'].filter(k => duo[k].elements().length).map(k => duo[k].elements().boundingBox());
+    const x1 = Math.min.apply(null, bbs.map(b => b.x1)), x2 = Math.max.apply(null, bbs.map(b => b.x2));
+    const y1 = Math.min.apply(null, bbs.map(b => b.y1)), y2 = Math.max.apply(null, bbs.map(b => b.y2));
+    const w = duo.a.width() - 40, h = duo.a.height() - 40;
+    // um fluxo comprido fica legivel a partir do comeco; o resto se alcanca arrastando
+    const zw = w / (x2 - x1), zh = h / (y2 - y1), all_ = Math.min(zw, zh), tb = opts().dir === 'TB';
+    const z = Math.min(1.2, Math.max(all_, tb ? Math.min(zh, zw * 3) : Math.min(zw, zh * 3)));
+    duo.a.viewport({zoom: z, pan: {x: 20 - x1 * z + Math.max(0, (w - (x2 - x1) * z) / 2), y: 20 - y1 * z}});
+    duo.b.viewport({zoom: z, pan: duo.a.pan()});
+  }
+
+  const STN = {igual: 'igual', ip: 'so no IP', dif: 'diferente', soA: 'so em A', soB: 'so em B'};
+  const stTag = st => '<span class="st ' + st + '">' + esc(STN[st]) + '</span>';
+  const pair = (l, r) => '<table class="dif"><tr><td>' + (esc(l) || '-') + '</td><td>' + (esc(r) || '-') + '</td></tr></table>';
+  function objDiffHtml(ob) {
+    if (!CMP.details) return '<p class="meta">Linhas omitidas (--sem-config).</p>';
+    return (ob.a.length + ob.b.length ? '<div class="meta">A | B</div>' + pair(ob.a.join('\n'), ob.b.join('\n')) : '') +
+      (ob.ip.length ? '<div class="meta">So no IP (pode ser esperado)</div>' + pair(ob.ip.map(x => x[0]).join('\n'), ob.ip.map(x => x[1]).join('\n')) : '');
+  }
+
+  function vsCompareHtml(id) {
+    const c = CMP.vs.find(v => v.id === id), infos = ['a', 'b'].map(k => inDev(k, id) ? DEV[k].N.get(id).info : null);
+    let h = '<h2>' + esc((inDev('a', id) || inDev('b', id)).name) + ' ' + stTag(c.status) + '</h2>' +
+      '<p class="meta">Laranja: diferente. Azul: muda so o IP. Roxo: so existe deste lado. Clique em um elemento para ver os detalhes.</p>';
+    const obs = c.objects.map(k => CMP.objects[k]).filter(x => x), diff = obs.filter(x => x.status !== 'igual'), order = {dif: 0, soA: 1, soB: 1, ip: 2};
+    h += '<h3>Configuracao: ' + (diff.length ? diff.length + ' de ' + obs.length + ' objetos nao batem' : 'os ' + obs.length + ' objetos usados batem') + '</h3>';
+    diff.sort((x, y) => order[x.status] - order[y.status]).forEach(x => {
+      const head = stTag(x.status) + esc(x.kind) + ' <b>' + esc(x.name) + '</b>';
+      h += x.status === 'soA' || x.status === 'soB' ? '<div style="margin-top:8px">' + head + '</div>'
+        : '<details' + (x.status === 'dif' ? ' open' : '') + '><summary>' + head + '</summary>' + objDiffHtml(x) + '</details>';
+    });
+    const same = obs.filter(x => x.status === 'igual');
+    if (same.length) h += '<details><summary>Iguais (' + same.length + ')</summary><p>' + same.map(x => esc(x.kind + ' ' + x.name)).join('<br>') + '</p></details>';
+    if (!infos[0] || !infos[1]) return h;
+    const L = infos.map(i => new Map(i.protection.layers.map(l => [l[0], l])));
+    h += '<h3>Protecao</h3><table class="lado"><tr><td><b>Camada</b></td><td><b>A</b></td><td><b>B</b></td></tr>' + Array.from(new Set([...L[0].keys(), ...L[1].keys()])).map(k => {
+      const x = L[0].get(k), y = L[1].get(k), cell = l => l ? tag(l[1], ST[l[1]]) + '<br>' + esc(l[2]) : '-';
+      return '<tr' + (x && y && x[1] === y[1] && x[2] === y[2] ? '' : ' class="mud"') + '><td>' + esc(k) + '</td><td>' + cell(x) + '</td><td>' + cell(y) + '</td></tr>';
+    }).join('') + '</table>';
+    const lists = (title, get) => {
+      const s = infos.map(i => new Map(get(i).map(g => [g[1], g])));
+      const only = (x, y) => Array.from(x.values()).filter(g => !y.has(g[1])), a = only(s[0], s[1]), b = only(s[1], s[0]), li = g => '<li>' + tag(g[0], g[0]) + esc(g[1]) + '</li>';
+      return '<h3>' + title + '</h3><p class="meta">' + (s[0].size - a.length) + ' em comum</p>' +
+        (a.length ? '<b>So em A</b><ul class="gaps">' + a.map(li).join('') + '</ul>' : '') + (b.length ? '<b>So em B</b><ul class="gaps">' + b.map(li).join('') + '</ul>' : '');
+    };
+    return h + lists('Pontos desprotegidos', i => i.protection.gaps) + lists('Alertas', i => i.notices || []);
   }
 
   function render(starts) {
@@ -3074,16 +3327,32 @@ a{color:#1a73e8}
     cy.layout(layout).run();
   }
 
+  function setMode(k) {
+    mode = k;
+    $('#cmp').classList.toggle('on', k === 'resumo');
+    $('#duo').classList.toggle('on', k === 'lado');
+    $('#cy').style.display = k === 'lado' ? 'none' : '';
+    $('#empty').style.display = 'none';
+    document.querySelectorAll('#modes button').forEach(b => b.classList.toggle('on', b.dataset.mode === k));
+    use(k === 'b' ? 'b' : 'a');
+    if (k !== 'lado' && k !== 'resumo') cy.resize();
+    header();
+  }
+
   function openVs(id) {
+    const sides = ['a', 'b'].filter(k => DEV[k] && inDev(k, id));
+    if (mode === 'resumo') setMode('lado');
+    if (mode !== 'lado' && !N.has(id)) setMode(sides[0]);
     current = id;
-    renderFlow(id, opts());
+    if (mode === 'lado') renderDuo(id, opts()); else renderFlow(id, opts());
     renderList();
-    showDetails(id);
+    if (mode === 'lado') { $('#det').innerHTML = vsCompareHtml(id); $('#det').scrollTop = 0; } else showDetails(id);
   }
 
   function showAll() {
+    if (mode === 'resumo' || mode === 'lado') setMode('a');
     current = '__all__';
-    render(DATA.nodes.filter(n => n.type === 'vs' || isUp(n.type)).map(n => n.id));
+    render(D.nodes.filter(n => n.type === 'vs' || isUp(n.type)).map(n => n.id));
     renderList();
   }
 
@@ -3145,6 +3414,9 @@ a{color:#1a73e8}
     if (!n) return;
     const info = n.info || {};
     let h = '<h2>' + esc(n.label.replace(/\n/g, ' \u00b7 ')) + '</h2><div class="meta">' + esc((TYPES[n.type] || [n.type])[0]) + '</div>';
+    if (mode === 'lado') h = '<p><button data-back="1">Voltar a comparacao do VS</button> <span class="meta">detalhes do equipamento ' + (D === DATA ? 'A' : 'B') + '</span></p>' + h;
+    const ob = objOf(id);
+    if (ob && ob.status !== 'igual') h += '<h3>Comparacao ' + stTag(ob.status) + '</h3>' + (ob.status === 'dif' || ob.status === 'ip' ? objDiffHtml(ob) : '');
     if (info.steps) h += stepsHtml(info.steps);
     if (info.notices && info.notices.length) h += '<h3>Alertas deste VS (' + info.notices.length + ')</h3><ul class="gaps">' +
       info.notices.map(g => '<li>' + tag(g[0], g[0]) + esc(g[1]) + '</li>').join('') + '</ul>';
@@ -3171,49 +3443,65 @@ a{color:#1a73e8}
   }
 
   function renderList() {
-    const f = $('#search').value.trim().toLowerCase();
-    const items = DATA.vsList.filter(v => !f || [v.name, v.dest, v.exposure].concat(v.fqdns, v.nat).join(' ').toLowerCase().includes(f));
-    $('#list').innerHTML = items.map(v =>
-      '<div class="vs' + (v.id === current ? ' active' : '') + (v.disabled ? ' off' : '') + '" data-id="' + esc(v.id) + '">' +
-      '<div class="n">' + esc(v.name) + '</div><div class="d">' + esc(v.dest) + (v.exposure ? ' \u00b7 ' + esc(v.exposure) : '') +
-      (v.fqdns.length ? ' \u00b7 ' + esc(v.fqdns.join(', ')) : '') + '</div>' +
-      v.layers.map(l => tag(l[1], (l[0].indexOf('WAF') === 0 ? 'WAF ' : 'AFM ') + ST[l[1]])).join('') + '</div>').join('') ||
-      '<p class="meta" style="padding:0 12px">Nenhum VS encontrado.</p>';
+    const f = $('#search').value.trim().toLowerCase(), want = $('#optSt').value;
+    const rows = CMP ? CMP.vs.map(c => { const a = inDev('a', c.id), b = inDev('b', c.id); return {id: c.id, st: c.status, sides: [a, b].filter(x => x), a: a, b: b}; })
+      : D.vsList.map(v => ({id: v.id, sides: [v], a: v}));
+    const items = rows.filter(r => !f || r.sides.some(v => [v.name, v.dest, v.exposure].concat(v.fqdns, v.nat).join(' ').toLowerCase().includes(f)))
+      .filter(r => !want || r.st === want || (want === 'x' && r.st !== 'igual') || (want === 'so' && r.st.indexOf('so') === 0));
+    const badges = v => v.layers.map(l => tag(l[1], (l[0].indexOf('WAF') === 0 ? 'WAF ' : 'AFM ') + ST[l[1]])).join('');
+    $('#list').innerHTML = items.map(r => {
+      const v = r.sides[0], w = r.sides[1], same = w && w.dest === v.dest;
+      return '<div class="vs' + (r.id === current ? ' active' : '') + (r.sides.every(x => x.disabled) ? ' off' : '') + '" data-id="' + esc(r.id) + '">' +
+        '<div class="n">' + esc(v.name) + '</div>' + (r.st ? stTag(r.st) : '') + '<div class="d">' + (w && !same ? 'A: ' + esc(v.dest) + '<br>B: ' + esc(w.dest) : esc(v.dest)) +
+        (v.exposure ? ' \u00b7 ' + esc(v.exposure) : '') + (v.fqdns.length ? ' \u00b7 ' + esc(v.fqdns.join(', ')) : '') + '</div>' +
+        (w && badges(v) !== badges(w) ? 'A ' + badges(v) + '<br>B ' + badges(w) : badges(v)) + '</div>';
+    }).join('') || '<p class="meta" style="padding:0 12px">Nenhum VS encontrado.</p>';
   }
 
   $('#list').addEventListener('click', ev => { const el = ev.target.closest('.vs'); if (el) openVs(el.dataset.id); });
-  $('#det').addEventListener('click', ev => { const a = ev.target.closest('[data-open]'); if (a) { ev.preventDefault(); openVs(a.dataset.open); } });
+  $('#det').addEventListener('click', ev => { const a = ev.target.closest('[data-open]'); if (a) { ev.preventDefault(); openVs(a.dataset.open); }
+    if (ev.target.closest('[data-back]')) $('#det').innerHTML = vsCompareHtml(current); });
   $('#search').addEventListener('input', renderList);
+  $('#optSt').addEventListener('change', renderList);
   ['#optMembers', '#optUp', '#optDir'].forEach(s => $(s).addEventListener('change', () => {
+    if (mode === 'resumo') return;
     if (current === '__all__') showAll(); else if (current) openVs(current);
   }));
   $('#btnAll').onclick = () => {
-    if (DATA.nodes.length > 1500 && !confirm('Sao ' + DATA.nodes.length + ' elementos. O desenho pode ficar lento. Continuar?')) return;
+    if (D.nodes.length > 1500 && !confirm('Sao ' + D.nodes.length + ' elementos. O desenho pode ficar lento. Continuar?')) return;
     showAll();
   };
-  $('#btnFit').onclick = () => cy.fit(undefined, 30);
-  const m = DATA.meta;
+  $('#btnFit').onclick = () => mode === 'lado' ? fitDuo() : cy.fit(undefined, 30);
   const fileName = s => s.normalize('NFD').replace(/[^\w.-]+/g, '_');
   $('#btnPng').onclick = () => {
-    const nm = current === '__all__' ? 'todos' : (N.get(current) ? N.get(current).label.split('\n')[0] : 'fluxo');
-    const img = new Image();
-    img.onload = () => {  // cabecalho com a identificacao do equipamento acima do desenho
-      const lines = [nm].concat(m.ident.map(f => f[0] + ': ' + f[1])), c = document.createElement('canvas'), x = c.getContext('2d');
-      const font = i => (i ? '22px' : 'bold 28px') + ' system-ui, Segoe UI, sans-serif';
-      const wide = lines.map((l, i) => { x.font = font(i); return x.measureText(l).width; });
-      const top = 40 + lines.length * 32;
-      c.width = Math.max(img.width, Math.max.apply(null, wide) + 60);
-      c.height = img.height + top;
+    if (mode === 'resumo') openVs(current || CMP.vs[0].id);
+    const views = mode === 'lado' ? ['a', 'b'].filter(k => duo[k].elements().length).map(k => [duo[k], DEV[k].data.meta, k.toUpperCase()]) : [[cy, D.meta, '']];
+    const nm = current === '__all__' ? 'todos' : (DEV.a.N.get(current) || N.get(current) || {label: 'fluxo'}).label.split('\n')[0];
+    const bbs = views.map(v => v[0].elements().boundingBox()), y1 = Math.min.apply(null, bbs.map(b => b.y1));
+    const scale = Math.min(2, 12000 / Math.max.apply(null, bbs.map(b => Math.max(b.w, b.h))), 16000 / bbs.reduce((s, b) => s + b.w, 0));
+    Promise.all(views.map(v => new Promise(ok => { const i = new Image(); i.onload = () => ok(i); i.src = v[0].png({full: true, scale: scale, bg: '#ffffff'}); }))).then(imgs => {
+      // cabecalho com a identificacao de cada equipamento acima do desenho
+      const c = document.createElement('canvas'), x = c.getContext('2d'), font = i => (i ? '22px' : 'bold 28px') + ' system-ui, Segoe UI, sans-serif';
+      const heads = views.map(v => [(v[2] ? v[2] + ' \u00b7 ' : '') + nm].concat(v[1].ident.map(f => f[0] + ': ' + f[1])));
+      const wide = heads.map((ls, k) => Math.max(imgs[k].width, ...ls.map((l, i) => { x.font = font(i); return x.measureText(l).width + 60; })) + (k ? 40 : 0));
+      const top = 40 + heads[0].length * 32;
+      c.width = wide.reduce((a, b) => a + b, 0);
+      c.height = top + Math.max(...imgs.map((im, k) => im.height + (bbs[k].y1 - y1) * scale));
       x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
-      x.fillStyle = '#1f2328';
-      lines.forEach((l, i) => { x.font = font(i); x.fillText(l, 30, 44 + i * 32); });
-      x.drawImage(img, 0, top);
+      let left = 0;
+      imgs.forEach((im, k) => {
+        const l0 = left + (k ? 40 : 0);
+        x.fillStyle = '#1f2328';
+        heads[k].forEach((l, i) => { x.font = font(i); x.fillText(l, l0 + 30, 44 + i * 32); });
+        x.drawImage(im, l0, top + (bbs[k].y1 - y1) * scale);
+        if (k) { x.fillStyle = '#bbb'; x.fillRect(left + 18, 0, 3, c.height); }
+        left += wide[k];
+      });
       const a = document.createElement('a');
       a.href = c.toDataURL('image/png');
-      a.download = fileName([m.file, nm].join('_')) + '.png';
+      a.download = fileName(views.map(v => v[1].file).concat(nm).join('_')) + '.png';
       a.click();
-    };
-    img.src = cy.png({full: true, scale: 2, bg: '#ffffff', maxWidth: 12000, maxHeight: 12000});
+    });
   };
 
   function compareHtml(c) {
@@ -3225,11 +3513,17 @@ a{color:#1a73e8}
         (d.a.length + d.b.length ? two(d.a.join('\n'), d.b.join('\n')) : '') +
         (d.ip.length ? '<div class="meta">Diferencas so de IP, que podem ser esperadas:</div>' + two(d.ip.map(x => x[0]).join('\n'), d.ip.map(x => x[1]).join('\n')) : '') + '</details>'
       : '<div>' + esc(d.name) + '</div>';
-    let h = '<h2>Comparacao entre os equipamentos</h2><table><tr><th>A (mapa desta pagina)</th><th>B</th></tr><tr><td>' +
+    let h = '<h2>Comparacao entre os equipamentos</h2><table><tr><th>A</th><th>B</th></tr><tr><td>' +
       c.idents.map(i => i.map(f => esc(f[0] + ': ' + f[1])).join('<br>')).join('</td><td>') + '</td></tr></table>' +
       '<p class="meta">Datas de criacao e alteracao sao ignoradas. Senhas e chaves aparecem mascaradas e nao sao comparadas.</p>' +
       '<table><tr><th>Objeto</th><th>So em A</th><th>So em B</th><th>Diferentes</th><th>Diferentes so no IP</th><th>Iguais</th></tr>' +
       c.groups.map(g => '<tr><td>' + esc(g.title) + '</td><td>' + [g.onlyA.length, g.onlyB.length, g.diff.length, g.ip.length, g.same].join('</td><td>') + '</td></tr>').join('') + '</table>';
+    const by = st => c.vs.filter(v => v.status === st).length, name = v => (inDev('a', v.id) || inDev('b', v.id)).name;
+    h += '<h3>Situacao de cada VS</h3><p class="meta">Conta tambem os objetos que o VS usa: pools, monitores, iRules, policies, perfis e politicas de seguranca. Clique para ver os dois fluxos lado a lado.</p><p>' +
+      ['igual', 'ip', 'dif', 'soA', 'soB'].map(st => stTag(st) + by(st)).join(' &nbsp; ') + '</p>' +
+      '<table><tr><th>VS</th><th>Situacao</th><th>O que nao bate</th></tr>' + c.vs.filter(v => v.status !== 'igual').map(v => '<tr><td><a href="#" data-open="' + esc(v.id) + '">' + esc(name(v)) + '</a></td><td>' + stTag(v.status) + '</td><td>' +
+        (v.status.indexOf('so') === 0 ? esc(twinText(v.status === 'soA' ? 'a' : 'b', v.id) || '-') : esc(v.objects.map(k => c.objects[k]).filter(x => x && x.status !== 'igual').map(x => x.kind + ' ' + x.name + (x.status === 'dif' ? '' : ' (' + STN[x.status] + ')')).join(', ') || 'camadas de protecao')) +
+        '</td></tr>').join('') + '</table>';
     c.groups.forEach(g => {
       if (!(g.onlyA.length + g.onlyB.length + g.diff.length + g.ip.length)) return;
       h += '<h3>' + esc(g.title) + '</h3>';
@@ -3239,13 +3533,19 @@ a{color:#1a73e8}
     });
     return h;
   }
-  if (DATA.compare) {
-    const show = on => { $('#cmp').classList.toggle('on', on); $('#btnCmp').textContent = on ? 'Voltar ao fluxo' : 'Comparar equipamentos'; };
-    $('#cmp').innerHTML = compareHtml(DATA.compare);
-    $('#btnCmp').style.display = '';
-    $('#btnCmp').onclick = () => show(!$('#cmp').classList.contains('on'));
-    ['#list', '#btnAll', '#btnFit', '#btnPng'].forEach(s => $(s).addEventListener('click', () => show(false)));
-    show(true);
+  if (CMP) {
+    $('#cmp').innerHTML = compareHtml(CMP);
+    $('#modes').classList.add('on');
+    $('#cmpFilter').style.display = '';
+    $('#modes').addEventListener('click', ev => {
+      const k = ev.target.dataset.mode;
+      if (!k) return;
+      setMode(k);
+      if (k === 'resumo') return;
+      const id = current && current !== '__all__' ? current : CMP.vs[0].id;
+      if (k !== 'lado' && !inDev(k, id)) openVs(DEV[k].data.vsList[0].id); else openVs(id);
+    });
+    $('#cmp').addEventListener('click', ev => { const a = ev.target.closest('[data-open]'); if (a) { ev.preventDefault(); openVs(a.dataset.open); } });
   }
   cy.on('tap', 'node', ev => {
     const t = ev.target;
@@ -3267,13 +3567,21 @@ a{color:#1a73e8}
 
   $('#legend').innerHTML = Object.values(TYPES).map(v => '<span><i style="background:' + v[1] + ';border-color:' + v[2] + '"></i>' + esc(v[0]) + '</span>').join('') +
     '<span style="color:#1a73e8">&#9473;&#9654; ordem de execucao</span>';
-  $('#ident').innerHTML = m.ident.map(f => esc(f[0]) + ': <b>' + esc(f[1]) + '</b>').join('<br>');
-  $('#meta').innerHTML = esc(m.counts) + '<br>Gerado em ' + esc(m.generated);
-  $('#alerts').innerHTML = DATA.alerts.length
-    ? '<h2>Alertas (' + DATA.alerts.length + ')</h2><ul>' + DATA.alerts.map(a => '<li>' + esc(a) + '</li>').join('') + '</ul>'
-    : '<h2>Alertas</h2><p class="meta">Nenhum.</p>';
+  function header() {  // identificacao e alertas do equipamento em foco, ou dos dois na comparacao
+    const both = CMP && mode !== 'a' && mode !== 'b', devs = both ? ['a', 'b'] : [D === DATA ? 'a' : 'b'];
+    $('#ident').innerHTML = devs.map(k => (CMP ? '<b>' + k.toUpperCase() + '</b> ' : '') + DEV[k].data.meta.ident.map(f => esc(f[0]) + ': <b>' + esc(f[1]) + '</b>').join('<br>')).join('<div style="height:6px"></div>');
+    $('#meta').innerHTML = devs.map(k => esc(DEV[k].data.meta.counts)).join('<br>') + '<br>Gerado em ' + esc(DATA.meta.generated);
+    const list = a => '<ul>' + a.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>';
+    if (both) {
+      const A = DATA.alerts, B = DATA.other.alerts, a = A.filter(x => !B.includes(x)), b = B.filter(x => !A.includes(x)), c = A.filter(x => B.includes(x));
+      $('#alerts').innerHTML = '<h2>Alertas</h2>' + [['So em A', a], ['So em B', b], ['Nos dois', c]].map(g => '<details' + (g[0] === 'Nos dois' ? '' : ' open') + '><summary>' + g[0] + ' (' + g[1].length + ')</summary>' + list(g[1]) + '</details>').join('');
+    } else {
+      $('#alerts').innerHTML = D.alerts.length ? '<h2>Alertas (' + D.alerts.length + ')</h2>' + list(D.alerts) : '<h2>Alertas</h2><p class="meta">Nenhum.</p>';
+    }
+  }
+  setMode(mode);
   renderList();
-  if (DATA.vsList.length) openVs(DATA.vsList[0].id);
+  if (!CMP && D.vsList.length) openVs(D.vsList[0].id);
 })();
 </script>
 </body>
@@ -3294,7 +3602,8 @@ def file_id(cfg):
     return re.sub(r"[^\w.-]+", "_", "_".join(x for x in (cfg.ident["host"], day) if x))
 
 
-def write_html(builder, path, title, libs_dir=None, other=None, no_config=False):
+def page_data(builder):
+    """Tudo o que a pagina mostra de um equipamento."""
     g, cfg = builder.g, builder.cfg
     vs_list = []
     for vname, v in sorted(cfg.virtuals.items()):
@@ -3309,18 +3618,24 @@ def write_html(builder, path, title, libs_dir=None, other=None, no_config=False)
         counts += " \u00b7 %d regras NAT" % len(builder.nats)
     if builder.fqdns:
         counts += " \u00b7 %d FQDNs" % len(builder.fqdns)
-    data = {
+    return {
         "nodes": list(g.nodes.values()), "edges": g.edges, "vsList": vs_list,
         "alerts": sorted(set(builder.alerts)),
         "meta": {"counts": counts, "generated": _dt.datetime.now().strftime("%d/%m/%Y %H:%M"),
                  "sources": cfg.sources, "ident": ident_fields(cfg), "file": file_id(cfg) or "f5"},
     }
+
+
+def write_html(builder, path, title, libs_dir=None, other=None, no_config=False):
+    """other: Builder do segundo equipamento, para a comparacao."""
+    data = page_data(builder)
     if other:
-        data["compare"] = {"idents": [ident_fields(cfg), ident_fields(other)], "groups": compare(cfg, other), "details": not no_config}
+        data["other"] = page_data(other)
+        cmp_ = data["compare"] = dict(compare_vs(builder, other), idents=[ident_fields(builder.cfg), ident_fields(other.cfg)],
+                                      groups=compare(builder.cfg, other.cfg), details=not no_config)
         if no_config:
-            for grp in data["compare"]["groups"]:
-                for d in grp["diff"] + grp["ip"]:
-                    d.update(a=[], b=[], ip=[])
+            for d in [d for grp in cmp_["groups"] for d in grp["diff"] + grp["ip"]] + list(cmp_["objects"].values()):
+                d.update(a=[], b=[], ip=[])
     blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     html = (HTML_TEMPLATE.replace("__LIBS__", libs_html(libs_dir))
             .replace("__TITLE__", title.replace("<", "&lt;")).replace("__DATA__", blob))
@@ -3451,13 +3766,14 @@ def main(argv=None):
     fqdns = resolve_fqdns(recs) if recs else {}
 
     b = Builder(cfg, vips, fqdns).build()
+    b2 = Builder(other, vips, fqdns).build() if other else None
     if a.sem_config:
-        for n in b.g.nodes.values():
+        for n in [n for x in (b, b2) if x for n in x.g.nodes.values()]:
             for k in ("raw", "code", "lines"):
                 n["info"].pop(k, None)
     name = file_id(cfg)
     a.output = a.output or "f5_fluxo%s.html" % ("_" + name if name else "")
-    write_html(b, a.output, a.title, a.libs, other, a.sem_config)
+    write_html(b, a.output, a.title, a.libs, b2, a.sem_config)
     if a.csv:
         write_csv(b, a.csv)
     if a.json:

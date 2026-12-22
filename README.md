@@ -179,7 +179,15 @@ Com base no NAT e no IP do VS, cada virtual server é classificado:
 
 ### 3.5 Comparar dois equipamentos
 
-Com dois qkviews na entrada, ou com `--comparar ARQ` para qualquer tipo de entrada, o HTML mostra o mapa do primeiro equipamento (A) e o botão **Comparar equipamentos**, com os objetos que só existem em A ou em B, os diferentes (linha a linha) e, à parte, os que diferem **só no IP**, o que pode ser esperado.
+Com dois qkviews na entrada, ou com `--comparar ARQ` para qualquer tipo de entrada, o HTML traz os dois equipamentos (A e B) sem misturar objetos de mesmo nome. Os botões no topo escolhem a visão:
+
+| Visão | O que mostra |
+|---|---|
+| **Resumo** | situação de cada VS e dos objetos: iguais, só em A, só em B, diferentes e diferentes **só no IP**, o que pode ser esperado |
+| **Lado a lado** | o fluxo do VS escolhido nos dois equipamentos, com os passos alinhados e zoom sincronizado. Laranja: diferente. Azul: muda só o IP. Roxo: só existe daquele lado. À direita, as linhas de configuração que não batem, as camadas de proteção, os pontos desprotegidos e os alertas de cada um |
+| **Só o A** / **Só o B** | o mapa completo de um equipamento |
+
+A situação de um VS conta também os objetos que ele usa: se a configuração do VS é igual, mas uma iRule ou o monitor do pool mudou, ele aparece como diferente. A lista da esquerda pode ser filtrada por situação. Os VSs são ligados pelo nome completo; se o nome só existe em um lado, o mapa avisa quando há outro com o mesmo IP e porta. O PNG sai com os dois fluxos. `--csv` e `--json` trazem só o equipamento A.
 
 São comparados virtual servers, pools, iRules, policies (LTM, WAF e AFM), perfis, monitores, persistência, SNAT e data-groups. Datas de criação e alteração são ignoradas, assim como a ordem dos campos. A ordem das iRules no VS e das regras do AFM conta, porque muda o resultado. Senhas e chaves não são comparadas: aparecem mascaradas.
 

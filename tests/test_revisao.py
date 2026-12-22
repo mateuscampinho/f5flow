@@ -418,6 +418,26 @@ class Comparacao(unittest.TestCase):
         self.assertEqual(g["Virtual servers"]["diff"][0]["a"], ["rules, na ordem: /Common/r, /Common/s"])
 
 
+    def test_situacao_do_vs_conta_o_que_ele_usa(self):
+        so = "ltm virtual /Common/vs_%s {\n destination /Common/10.30.0.60:80\n}\n"
+        a = build(LOJA + so % "a", BASE)
+        c = lambda conf: {v["id"][11:]: v["status"] for v in f5flow.compare_vs(a, build(conf, BASE))["vs"]}
+        self.assertEqual(c(LOJA + so % "a"), {"vs_loja": "igual", "vs_dns": "igual", "vs_a": "igual"})
+        self.assertEqual(c(LOJA + so % "b"), {"vs_loja": "igual", "vs_dns": "igual", "vs_a": "soA", "vs_b": "soB"})
+        ip = c(LOJA.replace("10.30.0.53", "10.31.0.53") + so % "a")
+        self.assertEqual((ip["vs_dns"], ip["vs_loja"]), ("ip", "igual"))
+        # iRule, monitor do pool escolhido pela iRule e modo do WAF mudam o VS que os usa, e so ele
+        for de, para in (('"/app"', '"/novo"'), ("recv OK", "recv PRONTO"), ("monitor /Common/mon_a and /Common/mon_b", "monitor /Common/mon_b")):
+            r = c(LOJA.replace(de, para) + so % "a")
+            self.assertEqual((r["vs_loja"], r["vs_dns"]), ("dif", "igual"), de)
+        waf = "asm policy /Common/waf_padrao {\n active\n%s}\n"
+        x, y = build(LOJA, BASE, waf % ""), build(LOJA, BASE, waf % "")
+        x.cfg.asm_policies["/Common/waf_padrao"]["mode"], y.cfg.asm_policies["/Common/waf_padrao"]["mode"] = "enabled", "disabled"
+        r = f5flow.compare_vs(x, y)
+        self.assertEqual({v["id"]: v["status"] for v in r["vs"]}, {"vs:/Common/vs_loja": "dif", "vs:/Common/vs_dns": "igual"})
+        self.assertIn("modo do WAF: bloqueio", r["objects"]["asm policy|/Common/waf_padrao"]["a"])
+
+
 class Segredos(unittest.TestCase):
     def test_mascara(self):
         for s in ('password hunter2x', 'passphrase "um dois"', ' secret $M$ab$xxxxyyyy', 'set api_key "k-998877"', 'set static::senha abc123x',
@@ -488,10 +508,14 @@ class Saida(unittest.TestCase):
         data = json.loads(re.search(r"<script>const DATA = (.*?);</script>", page).group(1).replace("<\\/", "</"))
         self.assertEqual(data["compare"]["idents"][1][0][1], "bigip-b.exemplo.com.br")
         self.assertEqual([d["name"] for d in data["compare"]["groups"][0]["ip"]], ["vs_loja"])
+        # cada equipamento com o seu proprio mapa, sem misturar objetos de mesmo nome
+        dest = lambda d: next(v["dest"] for v in d["vsList"] if v["name"] == "vs_loja")
+        self.assertEqual((dest(data), dest(data["other"])), ("200.100.50.10:443", "200.100.50.20:443"))
 
     def test_sem_config(self):
         page, data = self.gera("--sem-config", "--comparar", str(self.d / "lojaB.qkview"))
-        self.assertFalse([n for n in data["nodes"] if {"raw", "code"} & set(n["info"])])
+        self.assertFalse([n for n in data["nodes"] + data["other"]["nodes"] if {"raw", "code"} & set(n["info"])])
+        self.assertFalse(any(o["a"] or o["b"] or o["ip"] for o in data["compare"]["objects"].values()))
         self.assertNotIn("STREAM::expression {", page.split("const DATA")[1])
         self.assertFalse(any(d["a"] or d["ip"] for g in data["compare"]["groups"] for d in g["diff"] + g["ip"]))
 
