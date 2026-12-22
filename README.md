@@ -218,7 +218,8 @@ A tela tem três colunas:
 - VSs desabilitados aparecem riscados.
 
 **Centro — fluxograma**
-- **Clique** em um nó: destaca o caminho dele (o resto fica esmaecido) e mostra os detalhes à direita.
+- Cada VS mostra os passos numerados **na ordem de execução**, com as condições e os destinos de cada um ao lado.
+- **Clique** em um nó: destaca o que roda antes dele e os seus próprios destinos (o resto fica esmaecido) e mostra os detalhes à direita.
 - **Duplo clique** em um VS: abre o fluxo daquele VS (útil em encadeamentos `virtual → virtual`).
 - **Clique no fundo**: remove o destaque.
 - Roda do mouse para zoom; arraste para mover.
@@ -264,7 +265,8 @@ A gravidade considera a exposição: a mesma falha pesa mais em um VS com NAT ou
 | Rosa | Redirect / HTTP::respond |
 | Vermelho escuro (octógono) | Reject / drop |
 | Cinza tracejado | Destino dinâmico ou objeto não encontrado |
-| Linha verde tracejada | Default pool |
+| Linha azul grossa | Ordem de execução (passos numerados) |
+| Linha verde tracejada | Default pool (em "Ver todos") |
 | Linha laranja | Entrada (DNS/NAT) |
 | Linha lilás | Encaminhamento para outro virtual server |
 
@@ -282,7 +284,7 @@ Com `--csv`, é gerada **uma linha por caminho possível** (VS × mecanismo × c
 | `virtual_server` | nome completo do VS |
 | `destino_vs` | IP:porta do VS |
 | `estado` | habilitado / desabilitado |
-| `mecanismo` | `1. LTM policy`, `2. iRule`, `default pool`… (número = ordem de avaliação) |
+| `mecanismo` | `1. LTM policy`, `2. iRule`, `default pool`… (número = passo na ordem de execução) |
 | `objeto` | nome da policy ou iRule |
 | `evento` | evento da iRule (`HTTP_REQUEST`, `CLIENT_ACCEPTED`…) |
 | `condicao` | condição que leva ao destino |
@@ -321,13 +323,20 @@ O painel de alertas (e o total no terminal) aponta possíveis problemas de confi
 
 ## 8. Como a análise funciona
 
-**Ordem de avaliação no VS** (exibida também nos detalhes de cada VS):
+**Ordem de execução no VS.** O mapa de cada VS mostra passos numerados, ligados pela linha azul, na ordem em que o BIG-IP os executa. Uma iRule com vários eventos aparece uma vez em cada evento:
 
-1. **LTM policies**, na ordem em que estão no VS;
-2. **iRules**, na ordem listada;
-3. **default pool** — usado só se nada acima selecionou outro destino.
+1. `FLOW_INIT` (iRules), antes do AFM;
+2. AFM: global, route domain e VS;
+3. `CLIENT_ACCEPTED` e eventos do TLS com o cliente (`CLIENTSSL_*`);
+4. `HTTP_REQUEST`: LTM policies e depois iRules;
+5. inspeção do WAF (ASM);
+6. escolha do pool: vale a última seleção feita acima e, se não houve nenhuma, o default pool;
+7. eventos do lado do servidor (`LB_SELECTED`, `SERVER_CONNECTED`, `SERVERSSL_*`);
+8. `HTTP_RESPONSE`: LTM policies e depois iRules.
 
-A última seleção de pool vence. No fluxograma, as arestas do VS são numeradas (`1º LTM policy`, `2º iRule`…).
+No mesmo evento, a LTM policy roda antes das iRules. Entre iRules, roda primeiro a de menor `priority` (padrão 500) e, no empate, a que vem antes no VS. Um redirect não impede as iRules seguintes de rodar, a menos que haja `event disable`. Eventos cuja posição não é conhecida aparecem no fim, com esse aviso.
+
+Referências: [priority](https://clouddocs.f5.com/api/irules/priority.html), [FLOW_INIT](https://clouddocs.f5.com/api/irules/FLOW_INIT.html), [LTM policy e iRules](https://community.f5.com/kb/technicalarticles/verifying-local-traffic-policy-and-irule-precedence/278886), [iRules e ASM](https://community.f5.com/t/big-ip-ltm-asm-order-of-operations/39865).
 
 **LTM policies:** cada regra vira um nó de condição (com o ordinal), e as ações são traduzidas: `forward select pool/node/virtual`, `http-reply redirect location`, `asm enable policy` (WAF), `asm disable`, `reset`/`shutdown` (reject). Ações sem destino de tráfego (ex.: inserir header) aparecem só no CSV como "outras".
 

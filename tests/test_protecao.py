@@ -197,6 +197,48 @@ class QkviewReal(unittest.TestCase):
         self.assertIsNone(achado("defaults-from /Common/pai", pai))
 
 
+def rule(name, code):
+    return "ltm rule /Common/%s {\n%s\n}\n" % (name, code)
+
+
+def passos(b, vs="/Common/vs"):
+    return [(s["event"], s["title"].split()[-1]) for s in b.g.nodes["vs:" + vs]["info"]["steps"]]
+
+
+class OrdemDeExecucao(unittest.TestCase):
+    def test_eventos_policy_waf_e_pool(self):
+        b = build(vs("fw-enforced-policy /Common/f\n" + USE_L7 + "\nrules {\n /Common/r1\n /Common/r2\n }"),
+                  l7(WAF_ALL), ASM % "enabled", fw("f", DROP_ALL),
+                  rule("r1", "when HTTP_RESPONSE {\n log local0. x\n}\nwhen HTTP_REQUEST {\n pool p\n}"),
+                  rule("r2", "when CLIENTSSL_HANDSHAKE {\n log local0. x\n}\nwhen FLOW_INIT {\n drop\n}"))
+        self.assertEqual(passos(b), [
+            ("FLOW_INIT", "r2"), ("AFM virtual server", "f"), ("CLIENTSSL_HANDSHAKE", "r2"), ("HTTP_REQUEST", "l7"),
+            ("HTTP_REQUEST", "r1"), ("WAF inspeciona", "w"), ("Escolha do pool", "p"), ("HTTP_RESPONSE", "r1")])
+        steps = b.g.nodes["vs:/Common/vs"]["info"]["steps"]
+        self.assertEqual([len(s["branches"]) for s in steps], [1, 0, 0, 1, 1, 0, 0, 0])
+
+    def test_priority_e_ordem_no_vs(self):
+        corpo = "when HTTP_REQUEST%s {\n log local0. x\n}"
+        b = build(vs("rules {\n /Common/a\n /Common/b\n /Common/c\n /Common/d\n }"),
+                  rule("a", "priority 900\n" + corpo % ""), rule("b", corpo % ""), rule("c", corpo % " priority 100"), rule("d", corpo % ""))
+        self.assertEqual([n for _e, n in passos(b)], ["c", "b", "d", "a", "p"])
+
+    def test_blocos_ignoram_comentario_e_rule_init(self):
+        code = "when RULE_INIT {\n set static::x 1\n}\n# when CLIENT_CLOSED {\n#}\nwhen HTTP_REQUEST {\n event disable all\n}"
+        self.assertEqual([(x["event"], x["stops"]) for x in f5flow.irule_blocks(code)], [("RULE_INIT", False), ("HTTP_REQUEST", True)])
+        b = build(vs("rules {\n /Common/r\n }"), rule("r", code))
+        self.assertEqual(passos(b), [("HTTP_REQUEST", "r"), ("Escolha do pool", "p")])
+
+    def test_policy_de_resposta_vem_depois_do_pool(self):
+        resp = "h {\n actions {\n 0 {\n http-header\n response\n insert\n name X\n }\n }\n ordinal 1\n }\n"
+        self.assertEqual(passos(build(vs(USE_L7), l7(resp))), [("Escolha do pool", "p"), ("HTTP_RESPONSE", "l7")])
+
+    def test_csv_segue_os_passos(self):
+        b = build(vs("rules {\n /Common/a\n /Common/b\n }"), rule("a", "when HTTP_REQUEST {\n reject\n}"), rule("b", "when FLOW_INIT {\n drop\n}"))
+        self.assertEqual([(f["mecanismo"], f["objeto"]) for f in b.flows],
+                         [("1. iRule", "/Common/b"), ("2. iRule", "/Common/a"), ("default pool", "")])
+
+
 def asm_xml(rows, antes=""):
     linhas = "".join("   <row>\n    <id>1</id>\n    <name>%s</name>\n%s   </row>\n" % (
         n, "" if f is None else "    <flg_disable_rejects>%s</flg_disable_rejects>\n" % f) for n, f in rows)

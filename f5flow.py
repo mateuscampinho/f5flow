@@ -62,6 +62,8 @@ Limitacoes conhecidas:
     - A analise de iRules e heuristica (TCL nao e executado). Condicoes de
       if/elseif/switch sao reconstruidas a partir da estrutura de chaves; o
       painel de detalhes mostra o codigo com as linhas relevantes destacadas.
+    - A ordem de execucao segue os eventos do BIG-IP. Condicoes que dependem de
+      variaveis definidas em outra iRule nao sao avaliadas.
     - Os pontos desprotegidos vem so da configuracao: trafego real, assinaturas do
       WAF e excecoes dentro da politica ASM nao sao avaliados.
     - "else" aparece como "else" (a negacao do if anterior nao e expandida).
@@ -798,6 +800,59 @@ def analyze_irule(code):
     return findings
 
 
+# Posicao de cada evento no processamento de uma conexao. AFM, WAF e escolha do pool
+# entram entre os eventos (AFM_RANK, WAF_RANK, POOL_RANK).
+EVENT_RANK = {
+    "FLOW_INIT": 10, "CLIENT_ACCEPTED": 30, "CLIENT_DATA": 32,
+    "CLIENTSSL_CLIENTHELLO": 40, "CLIENTSSL_SERVERHELLO_SEND": 42, "CLIENTSSL_CLIENTCERT": 44,
+    "CLIENTSSL_HANDSHAKE": 46, "CLIENTSSL_DATA": 48,
+    "HTTP_REQUEST": 50, "DNS_REQUEST": 50, "HTTP_REQUEST_DATA": 52,
+    "ASM_REQUEST_VIOLATION": 61, "ASM_REQUEST_DONE": 62, "ASM_REQUEST_BLOCKING": 63,
+    "LB_SELECTED": 72, "LB_QUEUED": 73, "LB_FAILED": 74, "SERVER_INIT": 75, "SERVER_CONNECTED": 76,
+    "SERVERSSL_CLIENTHELLO_SEND": 77, "SERVERSSL_SERVERHELLO": 78, "SERVERSSL_SERVERCERT": 79, "SERVERSSL_HANDSHAKE": 80,
+    "HTTP_REQUEST_SEND": 82, "HTTP_REQUEST_RELEASE": 84, "SERVER_DATA": 86, "HTTP_RESPONSE_CONTINUE": 88,
+    "HTTP_RESPONSE": 90, "DNS_RESPONSE": 90, "HTTP_RESPONSE_DATA": 92, "ASM_RESPONSE_VIOLATION": 93,
+    "HTTP_RESPONSE_RELEASE": 94, "SERVER_CLOSED": 96, "CLIENT_CLOSED": 98,
+}
+AFM_RANK, WAF_RANK, POOL_RANK, UNKNOWN_RANK = 20, 60, 70, 99
+RE_BLOCK = re.compile(r"^[ \t]*(?:priority[ \t]+(\d+)|when[ \t]+(\w+)([^{\n]*)\{)", re.M)
+EFFECTS = [
+    (r"HTTP::(?:path|uri)\s+[^\]\s]", "reescreve a URL"), (r"HTTP::header\s+(?:insert|replace|remove)", "altera cabecalhos"),
+    (r"HTTP::cookie\s+(?:insert|remove)", "altera cookies"), (r"STREAM::(?:expression|enable)", "altera o conteudo"),
+    (r"(?<![\w:])persist\s", "define persistencia"), (r"(?<![\w:])snat(?:pool)?\s", "define SNAT"), (r"(?<![\w:])log\s", "registra log"),
+]
+
+
+def irule_blocks(code):
+    """Blocos 'when' da iRule: evento, priority (padrao 500), linhas e efeitos sem destino."""
+    out, pos, prio = [], 0, 500
+    while True:
+        m = RE_BLOCK.search(code, pos)
+        if not m:
+            return out
+        if m.group(1):  # 'priority N' fora dos blocos vale para os eventos seguintes
+            prio, pos = int(m.group(1)), m.end()
+            continue
+        end = _match_brace(code, m.end() - 1, True)
+        own = re.search(r"priority\s+(\d+)", m.group(3))
+        body = "\n".join(l for l in code[m.end():end].split("\n") if not l.strip().startswith("#"))
+        out.append({"event": m.group(2), "priority": int(own.group(1)) if own else prio,
+                    "first": code.count("\n", 0, m.end()) + 1, "last": code.count("\n", 0, end) + 1,
+                    "effects": [txt for rx, txt in EFFECTS if re.search(rx, body)],
+                    "stops": bool(re.search(r"(?<![\w:])event\s+(?:\w+\s+)?disable", body))})
+        pos = end + 1
+
+
+def policy_event(rule):
+    """Evento em que a regra da LTM policy e avaliada."""
+    words = " ".join(rule["conditions"] + [" ".join(a) for a in rule["actions"]]).split()
+    if "client-accepted" in words:
+        return "CLIENT_ACCEPTED"
+    if "ssl-client-hello" in words:
+        return "CLIENTSSL_CLIENTHELLO"
+    return "HTTP_RESPONSE" if "response" in words or "http-status" in words else "HTTP_REQUEST"
+
+
 def policy_action(words):
     def after(k):
         if k in words:
@@ -1260,6 +1315,7 @@ class Builder:
         self.cfg, self.nats, self.fqdns = cfg, nats or [], fqdns or {}
         self.g = Graph()
         self.alerts, self.flows = [], []
+        self.branches = {}  # ("policy"|"irule", nome) -> ramos condicao -> destinos
         self.vs_up = {}  # vs -> {'nat': [...], 'fqdn': [...], 'exposure': str}
 
     # -- nos de destino ------------------------------------------------------
@@ -1367,7 +1423,9 @@ class Builder:
         if not pol:
             g.node(pid, "missing", "policy %s\n(nao encontrada)" % short(pname), fields=[["Referencia", pname]])
             self.alerts.append("LTM policy referenciada mas nao encontrada: %s" % pname)
+            self.branches[("policy", pname)] = []
             return pid
+        branches = self.branches[("policy", pname)] = []
         new = pid not in g.nodes
         g.node(pid, "policy", "LTM policy %s\n%s" % (short(pname), pol["strategy"]),
                fields=[["Policy", pname], ["Estrategia", pol["strategy"]],
@@ -1386,19 +1444,23 @@ class Builder:
                                ["Acoes", "\n".join(" ".join(a) for a in rule["actions"]) or "nenhuma"],
                                ["Descricao", rule["description"] or "-"]])
                 g.edge(pid, rid, "#%s" % rule["ordinal"])
+            event = policy_event(rule)
+            branch = {"cond": rid, "event": event, "label": "#%s" % rule["ordinal"], "targets": []}
+            branches.append(branch)
             for ai, (kind, tgt) in enumerate(acts):
                 if kind == "other":
                     continue
                 tid, desc = self.target(kind, tgt, part, rid, ai)
+                branch["targets"].append([tid, {"waf": "asm enable", "waf-off": "asm disable"}.get(kind, kind)])
                 g.edge(rid, tid, {"waf": "asm enable", "waf-off": "asm disable"}.get(kind, kind),
                        "virtual" if kind == "virtual" else "")
-                self.flows.append(dict(row_base, mecanismo="%d. LTM policy" % order, objeto=pname,
+                self.flows.append(dict(row_base, mecanismo="%d. LTM policy" % order, objeto=pname, _event=event,
                                        evento="", condicao="%s: %s" % (rule["name"], cond_txt),
                                        acao=kind, destino=desc,
                                        membros=self.members_str(desc) if kind == "pool" else ""))
             others = [" ".join(a) for (k, _), a in zip(acts, rule["actions"]) if k == "other"]
             if others and not any(k != "other" for k, _ in acts):
-                self.flows.append(dict(row_base, mecanismo="%d. LTM policy" % order, objeto=pname, evento="",
+                self.flows.append(dict(row_base, mecanismo="%d. LTM policy" % order, objeto=pname, evento="", _event=event,
                                        condicao="%s: %s" % (rule["name"], cond_txt), acao="outras",
                                        destino="; ".join(others), membros=""))
         return pid
@@ -1407,8 +1469,17 @@ class Builder:
         g, part = self.g, part_of(vsname)
         iid = "irule:" + rname
         ir = self.cfg.irules.get(rname)
+        branches = self.branches[("irule", rname)] = []
         if not ir:
-            if base(rname).startswith("_sys_"):
+            if base(rname) == "_sys_https_redirect":
+                url = "https://[HTTP::host][HTTP::uri]"
+                g.node(iid, "irule", "iRule %s\n(sistema)" % short(rname), fields=[["iRule", rname]])
+                tid, desc = self.target("redirect", url, part, rname, 0)
+                g.edge(iid, tid, "HTTP_REQUEST \u00b7 redirect")
+                branches.append({"cond": None, "line": 1, "targets": [[tid, "redirect"]]})
+                self.flows.append(dict(row_base, mecanismo="%d. iRule" % order, objeto=rname, evento="HTTP_REQUEST",
+                                       condicao="-", acao="redirect", destino=desc, membros=""))
+            elif base(rname).startswith("_sys_"):
                 g.node(iid, "irule", "iRule %s\n(sistema)" % short(rname), fields=[["iRule", rname]])
             else:
                 g.node(iid, "missing", "iRule %s\n(nao encontrada)" % short(rname), fields=[["Referencia", rname]])
@@ -1447,6 +1518,9 @@ class Builder:
                 if f["line"] not in lines:
                     lines.append(f["line"])
             tid, desc = self.target(f["kind"], f["target"], part, "%s#%d" % (rname, idx), idx, f["member"])
+            branches.append({"cond": src if f["cond"] else None, "line": f["line"], "targets": [[tid, "%s \u00b7 L%d" % (
+                {"waf": "asm enable", "waf-off": "asm disable"}.get(f["kind"], f["kind"])
+                + (" membro " + f["member"] if f["member"] else ""), f["line"])]]})
             kind_lab = {"waf": "asm enable", "waf-off": "asm disable"}.get(f["kind"], f["kind"])
             lab = "%s \u00b7 L%d" % (kind_lab, f["line"]) if f["cond"] else "%s \u00b7 %s \u00b7 L%d" % (f["event"], kind_lab, f["line"])
             g.edge(src, tid, lab, "virtual" if f["kind"] == "virtual" else "")
@@ -1462,7 +1536,7 @@ class Builder:
                         g.edge(tid, pid, "via data-group %s" % short(dname))
                         self.flows.append(dict(row_base, mecanismo="%d. iRule" % order, objeto=rname, evento=f["event"],
                                                condicao="%s (via data-group %s)" % (f["cond"] or "-", short(dname)),
-                                               acao="pool", destino=resolve(self.cfg.pools, pn, part),
+                                               acao="pool", destino=resolve(self.cfg.pools, pn, part), linha=f["line"],
                                                membros=self.members_str(resolve(self.cfg.pools, pn, part))))
             self.flows.append(dict(row_base, mecanismo="%d. iRule" % order, objeto=rname, evento=f["event"],
                                    condicao=f["cond"] or "-", acao=f["kind"], destino=desc,
@@ -1489,11 +1563,11 @@ class Builder:
             order = 1
             for pname in v["policies"]:
                 self.policy(vname, pname, order, row_base)
-                g.edge(vid, "pol:" + pname, "%d\u00ba LTM policy" % order)
+                g.edge(vid, "pol:" + pname, "LTM policy")
                 order += 1
             for rname in v["rules"]:
                 self.irule(vname, rname, order, row_base)
-                g.edge(vid, "irule:" + rname, "%d\u00ba iRule" % order)
+                g.edge(vid, "irule:" + rname, "iRule")
                 order += 1
             if v["pool"]:
                 pid = self.pool_node(v["pool"])
@@ -1509,7 +1583,88 @@ class Builder:
                 self.alerts.append("VS desabilitado: %s" % vname)
             g.nodes[vid]["info"] = {"fields": self.vs_fields(vname, v, up), "raw": v["raw"]}
         self.protect()
+        for vname, v in cfg.virtuals.items():
+            g.nodes["vs:" + vname]["info"]["steps"] = self.steps(vname, v)
+        self.order_flows()
         return self
+
+    # -- ordem de execucao ---------------------------------------------------
+    def steps(self, vname, v):
+        """Passos de uma conexao neste VS, na ordem em que o BIG-IP os executa."""
+        g, cfg, raw = self.g, self.cfg, []
+
+        def add(rank, sub_, event, nid, title, note="", branches=(), **key):
+            raw.append(dict(key, rank=(rank,) + sub_, event=event, node=nid, title=title, note=note, branches=list(branches)))
+
+        for i, a in enumerate(g.nodes["vs:" + vname]["info"]["protection"]["afm"]):
+            add(AFM_RANK, (0, 0, i), "AFM " + a["ctx"], a["id"], g.nodes[a["id"]]["label"].split("\n")[0], "" if a["enforced"] else "staged: so registra")
+        for i, pname in enumerate(v["policies"]):
+            br = self.branches.get(("policy", pname), [])
+            for ev in sorted(set(b["event"] for b in br), key=EVENT_RANK.get) or ["HTTP_REQUEST"]:
+                add(EVENT_RANK[ev], (0, 0, i), ev, "pol:" + pname, "LTM policy " + short(pname),
+                    cfg.policies.get(pname, {}).get("strategy", ""), [b for b in br if b["event"] == ev], policy=pname)
+        for i, rname in enumerate(v["rules"]):
+            ir, br = cfg.irules.get(rname), self.branches.get(("irule", rname), [])
+            if not ir:
+                known = base(rname) == "_sys_https_redirect"
+                add(EVENT_RANK["HTTP_REQUEST"] if known else UNKNOWN_RANK, (1, 500, i), "HTTP_REQUEST" if known else "evento desconhecido",
+                    "irule:" + rname, "iRule " + short(rname), "iRule de sistema" if base(rname).startswith("_sys_") else "nao encontrada",
+                    br, irule=rname, first=0, last=1)
+                continue
+            for b in irule_blocks(ir["code"]):
+                if b["event"] == "RULE_INIT":  # roda ao carregar a configuracao, nao por conexao
+                    continue
+                mine = [x for x in br if b["first"] <= x["line"] <= b["last"]]
+                notes = ["priority %d" % b["priority"]] if b["priority"] != 500 else []
+                if not mine:
+                    notes.append(", ".join(b["effects"][:2]) or "sem destino detectado")
+                if b["stops"]:
+                    notes.append("event disable: pode encerrar aqui")
+                if b["event"] not in EVENT_RANK:
+                    notes.append("posicao nao determinada")
+                add(EVENT_RANK.get(b["event"], UNKNOWN_RANK), (1, b["priority"], i), b["event"], "irule:" + rname,
+                    "iRule " + short(rname), "\n".join(notes), mine, irule=rname, first=b["first"], last=b["last"])
+        cover = self.waf_of(vname, v)[0]
+        for i, p in enumerate(sorted(set(p for p, _c in cover if p))):
+            always = any(q == p and not c for q, c in cover)
+            add(WAF_RANK, (0, 0, i), "WAF inspeciona", "waf:" + p, short(p), asm_mode(cfg.asm_policies.get(p, {}))
+                + ("" if always else "\nso se foi ligado antes"))
+        if v["pool"]:
+            chooses = any(g.nodes[t]["type"] in ("pool", "node", "vs", "dynamic") for x in raw for b in x["branches"] for t, _l in b["targets"])
+            add(POOL_RANK, (0, 0, 0), "Escolha do pool", "pool:" + v["pool"], "default pool " + short(v["pool"]),
+                "so se nada acima escolheu destino" if chooses else "", default=True)
+
+        out = []
+        for n, x in enumerate(sorted(raw, key=lambda x: x["rank"]), 1):
+            label = wrap("%d. %s\n%s%s" % (n, x["event"], x["title"], "\n(%s)" % x["note"].replace("\n", ")\n(") if x["note"] else ""), 34, 7)
+            typ = g.nodes[x["node"]]["type"]
+            w, h = node_size(label, typ)
+            out.append({"n": n, "event": x["event"], "node": x["node"], "type": typ, "title": x["title"], "note": x["note"].replace("\n", "; "),
+                        "label": label, "w": w, "h": h,
+                        "branches": [{k: b.get(k) for k in ("cond", "label", "targets")} for b in x["branches"]]})
+            for row in self.flows:
+                if row["virtual_server"] != vname:
+                    continue
+                if x.get("default"):
+                    hit = row["mecanismo"] == "default pool"
+                elif x.get("policy"):
+                    hit = row.get("_event") == x["event"] and row["objeto"] == x["policy"]
+                else:
+                    hit = bool(x.get("irule")) and row["objeto"] == x["irule"] and x["first"] <= (row.get("linha") or 0) <= x["last"]
+                if hit:
+                    row["_step"] = n
+        for e in g.edges:
+            nums = [str(x["n"]) for x in out if x["node"] == e["target"]] if e["source"] == "vs:" + vname else []
+            if nums and e["kind"] != "default":
+                e["label"] = "%s \u00b7 passo %s" % (e["label"], ", ".join(nums))
+        return out
+
+    def order_flows(self):
+        """CSV na ordem de execucao; o numero do mecanismo e o do passo no mapa."""
+        for row in self.flows:
+            if row.get("_step") and row["mecanismo"] != "default pool":
+                row["mecanismo"] = "%d. %s" % (row["_step"], row["mecanismo"].split(". ", 1)[1])
+        self.flows.sort(key=lambda f: (f["virtual_server"], f.get("_step") or 999))
 
     # -- protecao ------------------------------------------------------------
     def fw_side(self, side):
@@ -1800,7 +1955,7 @@ class Builder:
                   ["Protocolo", v["protocol"] or "-"], ["Estado", "desabilitado" if v["disabled"] else "habilitado"],
                   ["Default pool", v["pool"] or "nenhum"],
                   ["LTM policies", "\n".join(v["policies"]) or "nenhuma"],
-                  ["iRules (ordem)", "\n".join(v["rules"]) or "nenhuma"],
+                  ["iRules (ordem no VS)", "\n".join(v["rules"]) or "nenhuma"],
                   ["Perfis", "\n".join(profs) or "-"],
                   ["Certificados", "\n".join(certs) or "-"],
                   ["Persistencia", "\n".join(persist) or "nenhuma"],
@@ -1816,9 +1971,6 @@ class Builder:
             fields.append(["NAT de entrada", "\n".join(sorted(set(up["nat"])))])
         if up["fqdn"]:
             fields.append(["FQDNs", "\n".join(sorted(set(up["fqdn"])))])
-        fields.append(["Ordem de avaliacao",
-                       "LTM policies -> iRules (na ordem listada) -> default pool. "
-                       "A ultima selecao de pool vence; o default pool so e usado se nada selecionar outro destino."])
         return fields
 
     def map_upstream(self):
@@ -1949,6 +2101,8 @@ h1{font-size:15px;margin:0 0 4px}
 .tag.parcial,.tag.verificar,.tag.media{background:#fff3cd;color:#7a5200}
 .tag.falta,.tag.alta{background:#fde7e7;color:#a01818}
 #det h3{font-size:12.5px;margin:14px 0 4px}
+#det ol.steps{margin:0;padding-left:22px}
+#det ol.steps li{margin-bottom:3px;word-break:break-word}
 #det ul.gaps{margin:0;padding:0;list-style:none}
 #det ul.gaps li{padding:5px 0;border-bottom:1px solid #eee}
 #det table.rules td:first-child{white-space:normal;width:auto;color:inherit}
@@ -1958,12 +2112,12 @@ h1{font-size:15px;margin:0 0 4px}
 #alerts ul{margin:0;padding-left:16px}
 #alerts li{margin-bottom:3px;word-break:break-all}
 h2{font-size:13px;margin:4px 0 6px}
-#main{position:relative;min-width:0}
-#cy{position:absolute;inset:0}
-#toolbar{position:absolute;top:8px;left:8px;z-index:5;display:flex;gap:6px;flex-wrap:wrap}
+#main{position:relative;min-width:0;min-height:0;display:flex;flex-direction:column}
+#cy{position:relative;flex:1;min-height:0}
+#toolbar{padding:8px;display:flex;gap:6px;flex-wrap:wrap}
 button{font:inherit;padding:5px 10px;border:1px solid #ccc;background:#fff;border-radius:6px;cursor:pointer}
 button:hover{background:#f2f2f2}
-#legend{position:absolute;bottom:8px;left:8px;z-index:5;background:rgba(255,255,255,.92);border:1px solid #ddd;border-radius:6px;padding:6px 8px;font-size:11px;display:flex;flex-wrap:wrap;gap:4px 10px;max-width:75%}
+#legend{border-top:1px solid #eee;padding:6px 8px;font-size:11px;display:flex;flex-wrap:wrap;gap:4px 10px}
 #legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px;border:1px solid}
 #det{border-left:1px solid #ddd;overflow:auto;padding:12px}
 #det table{border-collapse:collapse;width:100%;font-size:12px;margin:8px 0}
@@ -2057,6 +2211,7 @@ a{color:#1a73e8}
     {selector: 'edge[kind = "up"]', style: {'line-color': '#ef6c00', 'target-arrow-color': '#ef6c00'}},
     {selector: 'edge[kind = "afm"], edge[kind = "staged"]', style: {'line-color': '#00838f', 'target-arrow-color': '#00838f'}},
     {selector: 'edge[kind = "staged"]', style: {'line-style': 'dashed'}},
+    {selector: 'edge[kind = "seq"]', style: {'width': 3.5, 'line-color': '#1a73e8', 'target-arrow-color': '#1a73e8', 'arrow-scale': 1.3}},
     {selector: '.faded', style: {'opacity': 0.18}}
   ];
   const cy = cytoscape({container: $('#cy'), style: style, autounselectify: true, wheelSensitivity: 0.25, minZoom: 0.03, maxZoom: 3});
@@ -2096,10 +2251,102 @@ a{color:#1a73e8}
     return {nodes: Array.from(keep, id => N.get(id)), edges: Array.from(edges.values())};
   }
 
+  // Fluxo de um VS: passos em sequencia, cada um com seus ramos (condicao -> destino -> membros).
+  function flowTree(id, o) {
+    const seen = new Set();
+    let k = 0;
+    const mk = (ref, over) => Object.assign({id: 'v' + (k++), ref: ref, kids: []}, N.get(ref), {id: 'v' + k}, over);
+    const target = (ref, label) => {
+      const t = Object.assign(mk(ref), {elabel: label, ekind: N.get(ref).type === 'vs' ? 'virtual' : ''});
+      const again = seen.has(ref);
+      seen.add(ref);
+      if (t.type === 'vs') return t;
+      for (const e of OUT.get(ref) || []) {
+        const m = N.get(e.target);
+        if (m.type === 'member' && o.members && !again) t.kids.push(Object.assign(mk(e.target), {elabel: ''}));
+        if (t.type === 'dynamic' && m.type === 'pool') t.kids.push(target(e.target, e.label));
+      }
+      if (again && t.type === 'pool' && o.members) t.label += '\\n(membros ja mostrados)', t.h += 14;
+      return t;
+    };
+    const vs = mk(id);
+    const steps = vs.info.steps.map(s => {
+      const st = mk(s.node, {label: s.label, w: s.w, h: s.h, type: s.type});
+      const conds = new Map();
+      s.branches.forEach(b => {
+        let parent = st;
+        if (b.cond) {
+          if (!conds.has(b.cond)) { conds.set(b.cond, Object.assign(mk(b.cond), {elabel: b.label || ''})); st.kids.push(conds.get(b.cond)); }
+          parent = conds.get(b.cond);
+        }
+        b.targets.forEach(t => parent.kids.push(target(t[0], t[1])));
+      });
+      if (s.type === 'pool' && o.members) st.kids = target(s.node, '').kids;
+      return st;
+    });
+    return {vs: vs, steps: steps};
+  }
+
+  function renderFlow(id, o) {
+    const t = flowTree(id, o), lr = o.dir === 'LR', els = [], colW = [];
+    const deep = n => lr ? n.w : n.h, side = n => lr ? n.h : n.w;  // eixo da profundidade / eixo do empilhamento
+    const GAP = 16, STEP = 46, COL = lr ? 95 : 60;
+    const measure = (n, d) => { colW[d] = Math.max(colW[d] || 0, deep(n)); n.kids.forEach(c => measure(c, d + 1)); };
+    t.steps.forEach(s => measure(s, 0));
+    const colX = []; let x = 0;
+    colW.forEach((w, d) => { colX[d] = x + w / 2; x += w + COL; });
+    const node = (n, dx, sy) => els.push({group: 'nodes', data: {id: n.id, ref: n.ref, label: n.label, type: n.type, w: n.w, h: n.h}, position: lr ? {x: dx, y: sy} : {x: sy, y: dx}});
+    const edge = (a, b, label, kind) => els.push({group: 'edges', data: {id: 'ed' + els.length, source: a, target: b, label: label || '', kind: kind || ''}});
+    function place(n, d, top, first) {
+      let y = top;
+      const pos = [];
+      n.kids.forEach(c => { const r = place(c, d + 1, y, false); pos.push(r.c); y = r.end + GAP; });
+      const end = Math.max(y - GAP, top + side(n));
+      const c = first || !pos.length ? top + side(n) / 2 : Math.max(top + side(n) / 2, (pos[0] + pos[pos.length - 1]) / 2);
+      node(n, colX[d], c);
+      n.kids.forEach(ch => edge(n.id, ch.id, ch.elabel, ch.ekind));
+      return {c: c, end: Math.max(end, c + side(n) / 2)};
+    }
+    let y = 0, y0 = 0, prev = null;
+    t.steps.forEach((s, i) => {
+      const r = place(s, 0, y, true);
+      if (i) edge(prev, s.id, '', 'seq'); else y0 = r.c;
+      prev = s.id;
+      y = r.end + STEP;
+    });
+    let vx = t.steps.length ? -(COL + deep(t.vs) / 2) : 0;
+    node(t.vs, vx, y0);
+    if (t.steps.length) edge(t.vs.id, t.steps[0].id, '', 'seq');
+    if (o.up) {
+      let level = [[id, t.vs.id]], half = deep(t.vs) / 2;
+      const made = new Map([[id, t.vs.id]]);
+      for (let l = 0; l < 2 && level.length; l++) {
+        const next = [], links = [];
+        level.forEach(p => (IN.get(p[0]) || []).forEach(e => {
+          const s = N.get(e.source);
+          if (!isUp(s.type) || (l && s.type !== 'fqdn')) return;
+          if (!made.has(s.id)) { made.set(s.id, 'up' + made.size); next.push(s); }
+          links.push([made.get(s.id), p[1], e.label]);
+        }));
+        if (!next.length) break;
+        const wide = Math.max.apply(null, next.map(deep)), total = next.reduce((a, n) => a + side(n) + GAP, -GAP);
+        vx -= half + COL + wide / 2; half = wide / 2;
+        let u = y0 - total / 2;
+        next.forEach(n => { node(Object.assign({}, n, {id: made.get(n.id), ref: n.id}), vx, u + side(n) / 2); u += side(n) + GAP; });
+        links.forEach(k => edge(k[0], k[1], k[2], 'up'));
+        level = next.map(n => [n.id, made.get(n.id)]);
+      }
+    }
+    cy.elements().remove();
+    cy.add(els);
+    $('#empty').style.display = 'none';
+    cy.layout({name: 'preset', fit: true, padding: 30}).run();
+  }
+
   function render(starts) {
     const o = opts(), g = collect(starts, o);
     cy.elements().remove();
-    cy.add(g.nodes.map(n => ({group: 'nodes', data: {id: n.id, label: n.label, type: n.type, w: n.w, h: n.h}})));
+    cy.add(g.nodes.map(n => ({group: 'nodes', data: {id: n.id, ref: n.id, label: n.label, type: n.type, w: n.w, h: n.h}})));
     cy.add(g.edges.map(e => ({group: 'edges', data: {id: e.id, source: e.source, target: e.target, label: e.label || '', kind: e.kind || ''}})));
     $('#empty').style.display = g.nodes.length ? 'none' : 'flex';
     const layout = window.cytoscapeDagre
@@ -2110,7 +2357,7 @@ a{color:#1a73e8}
 
   function openVs(id) {
     current = id;
-    render([id]);
+    renderFlow(id, opts());
     renderList();
     showDetails(id);
   }
@@ -2150,6 +2397,15 @@ a{color:#1a73e8}
     }).join('') + '</table>';
   }
 
+  function stepsHtml(steps) {
+    if (!steps.length) return '';
+    return '<h3>Ordem de execucao</h3><ol class="steps">' + steps.map(s => '<li><b>' + esc(s.event) + '</b> \u00b7 ' + esc(s.title) +
+      (s.note ? ' <span class="meta">(' + esc(s.note) + ')</span>' : '') + '</li>').join('') + '</ol>' +
+      '<p class="meta">No mesmo evento, a LTM policy roda antes das iRules. Entre iRules, roda primeiro a de menor priority (padrao 500) e, no empate, ' +
+      'a que vem antes no VS. Um redirect nao impede as iRules seguintes de rodar, a menos que haja event disable. ' +
+      'Se mais de uma regra escolher pool, vale a ultima.</p>';
+  }
+
   function protectionHtml(p) {
     let h = '<h3>Pontos desprotegidos (' + p.gaps.length + ')</h3>';
     h += p.gaps.length ? '<ul class="gaps">' + p.gaps.map(g => '<li>' + tag(g[0], g[0]) + esc(g[1]) + '</li>').join('') + '</ul>'
@@ -2168,6 +2424,7 @@ a{color:#1a73e8}
     if (!n) return;
     const info = n.info || {};
     let h = '<h2>' + esc(n.label.replace(/\n/g, ' \u00b7 ')) + '</h2><div class="meta">' + esc((TYPES[n.type] || [n.type])[0]) + '</div>';
+    if (info.steps) h += stepsHtml(info.steps);
     if (info.protection) h += protectionHtml(info.protection);
     if (info.fields && info.fields.length) {
       h += '<table>' + info.fields.map(f => '<tr><td>' + esc(f[0]) + '</td><td>' + esc(f[1]).replace(/\n/g, '<br>') + '</td></tr>').join('') + '</table>';
@@ -2221,21 +2478,24 @@ a{color:#1a73e8}
   };
   cy.on('tap', 'node', ev => {
     const t = ev.target;
-    showDetails(t.id());
+    showDetails(t.data('ref'));
     cy.elements().removeClass('faded');
-    const keep = t.union(t.predecessors()).union(t.successors());
+    // o que roda antes, mais os ramos do proprio elemento (sem os passos seguintes)
+    let keep = t.union(t.predecessors()), next = t;
+    while (next.length) { next = next.outgoers('edge[kind != "seq"]').targets().difference(keep); keep = keep.union(next); }
+    keep = keep.union(keep.edgesWith(keep));
     cy.elements().not(keep).addClass('faded');
   });
   cy.on('tap', 'edge', ev => {
     const e = ev.target;
     cy.elements().removeClass('faded');
-    showDetails(e.source().id());
+    showDetails(e.source().data('ref'));
   });
   cy.on('tap', ev => { if (ev.target === cy) cy.elements().removeClass('faded'); });
-  cy.on('dbltap', 'node[type = "vs"]', ev => openVs(ev.target.id()));
+  cy.on('dbltap', 'node[type = "vs"]', ev => openVs(ev.target.data('ref')));
 
   $('#legend').innerHTML = Object.values(TYPES).map(v => '<span><i style="background:' + v[1] + ';border-color:' + v[2] + '"></i>' + esc(v[0]) + '</span>').join('') +
-    '<span>&#9473; default pool (tracejado)</span>';
+    '<span style="color:#1a73e8">&#9473;&#9654; ordem de execucao</span>';
   const m = DATA.meta;
   $('#meta').innerHTML = esc(m.counts) + '<br>Gerado em ' + esc(m.generated);
   $('#alerts').innerHTML = DATA.alerts.length
