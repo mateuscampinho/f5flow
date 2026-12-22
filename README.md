@@ -189,6 +189,16 @@ Com dois qkviews na entrada, ou com `--comparar ARQ` para qualquer tipo de entra
 
 **IPs diferentes são esperados:** o que muda só no IP conta como igual e fica recolhido nos detalhes. A situação de um VS conta também os objetos que ele usa: se a configuração do VS é igual, mas uma iRule ou o monitor do pool mudou, ele aparece como diferente. A lista da esquerda pode ser filtrada por situação. Os VSs são ligados pelo nome completo; se o nome só existe em um lado, o mapa avisa quando há outro com o mesmo IP e porta. O PNG sai com os dois fluxos. `--csv` e `--json` trazem só o equipamento A.
 
+**Standalone ou cluster.** O topo do resumo diz a relação entre os dois F5. O script a deduz dos *device groups* do `bigip_base.conf`; `--modo standalone` ou `--modo cluster` informa à mão, e o relatório avisa se a escolha não combina com a configuração.
+
+| Relação | Como é reconhecida | IP igual nos dois F5 |
+|---|---|---|
+| **standalone** | nenhum grupo `sync-failover` com os dois. Grupo `sync-only` (por exemplo, só para sincronizar o WAF) não faz failover | **problema**, em vermelho: cada F5 precisa do seu próprio IP |
+| **cluster** | os dois no mesmo grupo `sync-failover` | esperado para VS, SNAT, NAT e self IP flutuante; problema para self IP fixo e IP de gerência |
+| não identificada | sem `cm device` e `cm device-group` na entrada | "verificar"; informe com `--modo` |
+
+A busca cruza os endereços do próprio F5 (VS, self IP, SNAT, NAT e gerência), mesmo com nomes ou tipos diferentes. Ficam de fora os membros de pool, os VSs curinga (`0.0.0.0`) e os VSs de rede. Se os route domains forem diferentes, a gravidade é menor.
+
 São comparados virtual servers, pools, iRules, policies (LTM, WAF e AFM), perfis, monitores, persistência, SNAT e data-groups. Datas de criação e alteração são ignoradas, assim como a ordem dos campos. A ordem das iRules no VS e das regras do AFM conta, porque muda o resultado. Senhas e chaves não são comparadas: aparecem mascaradas.
 
 ---
@@ -204,6 +214,7 @@ python f5flow.py ENTRADA [ENTRADA ...] [opções]
 | `ENTRADA` | qkview, `bigip.conf` ou diretório (um ou mais) | — |
 | `-o`, `--output` | arquivo HTML de saída | `f5_fluxo_<hostname>_<data>.html` |
 | `--comparar` | segundo equipamento, para [comparação](#35-comparar-dois-equipamentos) | — |
+| `--modo` | relação entre os F5 comparados: `standalone` ou `cluster` | deduz |
 | `--anonimizar` | troca nomes, IPs, hosts e certificados por [valores fictícios](#anonimizar-e-mascarar) | — |
 | `--sem-config` | omite a configuração bruta e o código das iRules | — |
 | `--title` | título exibido no HTML | `Fluxo das aplicacoes F5` |

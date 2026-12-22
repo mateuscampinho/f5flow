@@ -51,6 +51,7 @@ DNS (opcional):
 
 Outras opcoes:
     --comparar ARQ  compara com um segundo equipamento (dois qkviews na entrada fazem o mesmo)
+    --modo M        standalone ou cluster; sem ela, a relacao e deduzida dos device groups
     --anonimizar    troca nomes, IPs, hosts e certificados por valores ficticios consistentes
     --sem-config    omite a configuracao bruta e o codigo das iRules
     --csv           exporta uma linha por caminho (VS x mecanismo x condicao x destino)
@@ -408,6 +409,9 @@ class F5Config:
         self.objects = {}  # (tipo tmsh, nome) -> corpo, para a comparacao
         self.ip_intel, self.pool_status = {}, {}
         self.has_base = self.has_global = False
+        # enderecos do proprio equipamento e grupos de sincronismo, para a comparacao
+        self.own_ips, self.arp_off = [], set()  # [(tipo, nome, ip, flutuante)]
+        self.device_groups, self.device, self.has_cm = {}, "", False
         self.ident = {"host": "", "version": "", "date": "", "files": []}
         self.anon = anon
 
@@ -487,6 +491,13 @@ class F5Config:
                     }
                 elif kind == "persistence" and len(toks) >= 4:
                     self.persist[full(toks[3])] = {"type": toks[2], "raw": raw}
+                elif kind == "snat-translation":
+                    self.own_ips.append(("SNAT", full(toks[2]), kv1(items, "address") or base(toks[2]), True))
+                elif kind == "nat":
+                    self.own_ips.append(("NAT", full(toks[2]), kv1(items, "translation-address", ""), True))
+                elif kind == "virtual-address":
+                    if kv1(items, "arp") == "disabled":
+                        self.arp_off.add(kv1(items, "address") or base(toks[2]))
                 elif kind == "snatpool":
                     self.snatpools[full(toks[2])] = {"members": listed(sub(items, "members")), "raw": raw}
             except Exception as exc:  # nunca derruba a analise por um objeto
@@ -548,8 +559,21 @@ class F5Config:
             self.ident["host"] = kv1(parse_body(body), "hostname", "") or self.ident["host"]
         elif t2 == ("cm", "device"):
             items = parse_body(body)
-            if kv1(items, "self-device") == "true" and not self.ident["host"]:
-                self.ident["host"] = kv1(items, "hostname", "") or base(name)
+            self.has_cm = True
+            if kv1(items, "self-device") == "true":
+                self.device = name
+                self.ident["host"] = self.ident["host"] or kv1(items, "hostname", "") or base(name)
+        elif t2 == ("cm", "device-group"):
+            items = parse_body(body)
+            self.has_cm = True
+            self.device_groups[name] = {"type": kv1(items, "type", "sync-only"), "asm": kv1(items, "asm-sync", "disabled") == "enabled",
+                                        "devices": sorted(full(d) for d in listed(sub(items, "devices")))}
+        elif t2 == ("net", "self") and len(toks) == 3:
+            items = parse_body(body)
+            group = base(kv1(items, "traffic-group", "traffic-group-local-only"))
+            self.own_ips.append(("self IP", name, kv1(items, "address", "").split("/")[0], group not in ("traffic-group-local-only", "none")))
+        elif t2 == ("sys", "management-ip") and len(toks) == 3:
+            self.own_ips.append(("IP de gerencia", "", toks[2].split("/")[0], False))
         elif t2 == ("net", "route-domain"):
             self.has_base = True
             items = parse_body(body)
@@ -664,7 +688,7 @@ class F5Config:
             snat_type, snat_pool = "snat", kv1(items, "snatpool")
         pool = kv1(items, "pool")
         self.virtuals[name] = {
-            "name": name, "raw": raw, "ip": ip, "port": port,
+            "name": name, "raw": raw, "ip": ip, "port": port, "mask": kv1(items, "mask", ""),
             "protocol": kv1(items, "ip-protocol", ""),
             "pool": full(pool, part) if pool else None,
             "rules": [full(r, part) for r in listed(sub(items, "rules"))],
@@ -1530,7 +1554,7 @@ max-age nosniff sameorigin origin allow-from referrer hsts includesubdomains pre
 clientside serverside contains balancing best bi bidir directional big checksum comment compatible device devices explicit firewall insecure
 internet legacy lists nat netmask objects reply revision rewrite settings sig svc target targets translated verification acceleration iso master
 tmp len the this random aggregated side at chars allowed dscp ttl mss nagle keepalive linger closing syncookie hw offload vary ciphergroup
-bandwidth responder stapling ocsp crldp tmsh cli guid uuid hex oct dec regsub scan cookies hdr req resp ctx idx cnt ret res buf
+bandwidth arp floating management failover trust network gerencia responder stapling ocsp crldp tmsh cli guid uuid hex oct dec regsub scan cookies hdr req resp ctx idx cnt ret res buf
 pop imap imaps pops rdp alt
 tmos ltm apm afm asa vdom fortigate paloalto pan os panos static twice arquivo equipamento qkview tar gz bash log local
 sem com para por quando se nao ou de do da dos das em um uma e o os as que
@@ -1580,6 +1604,8 @@ class Anonymizer:
         except ValueError:
             return text
         n = int(addr)
+        host = 0xFFFFFFFF >> int(plen) if plen and int(plen) <= 32 else 0
+        is_net = bool(host) and not n & host  # '10.1.0.0/16' continua rede; '10.1.0.5/16' (self IP) continua endereco
         top = n >> 24
         if top in (0, 127) or top >= 224:  # mascaras, qualquer origem, multicast
             return text
@@ -1593,8 +1619,8 @@ class Anonymizer:
                 prefix = b"%d:%d" % (bit, n >> (32 - bit))
                 net ^= (hashlib.sha256(self.key + prefix).digest()[0] & 1) << (23 - bit)
         n = (net << 8) | (n & 255)
-        if plen and int(plen) <= 32:
-            n &= (0xFFFFFFFF << (32 - int(plen))) & 0xFFFFFFFF
+        if is_net:
+            n &= ~host
         return str(ipaddress.IPv4Address(n)) + ("/" + plen if plen else "")
 
     def _sub(self, m):
@@ -1740,7 +1766,80 @@ def used_objects(cfg, vname):
     return seen[1:]
 
 
-def compare_vs(ba, bb):
+def relation(a, b, chosen=None):
+    """Os dois F5 formam um cluster de failover ou sao standalone entre si? Informado (--modo) ou deduzido dos device groups."""
+    own = [g for c in (a, b) for g, d in c.device_groups.items() if base(g) not in ("device_trust_group", "gtm")]
+    hosts = [{x for x in (c.device, full(c.ident["host"])) if x} for c in (a, b)]
+
+    def shared(kind):
+        out = []
+        for g in dict.fromkeys(own):
+            da, db = a.device_groups.get(g), b.device_groups.get(g)
+            if any(d and d["type"] == kind and set(d["devices"]) & hosts[0] and set(d["devices"]) & hosts[1] for d in (da, db)) or (
+                    da and db and da["type"] == db["type"] == kind and da["devices"] == db["devices"] and len(da["devices"]) > 1):
+                out.append(g)
+        return out
+    fail, sync = shared("sync-failover"), shared("sync-only")
+    waf = [g for g in sync if any(c.device_groups.get(g, {}).get("asm") for c in (a, b))]
+    names = lambda gs: ", ".join(base(g) for g in gs)
+    if fail:
+        found, why = "cluster", "os dois estao no grupo de failover %s (sync-failover)" % names(fail)
+    elif a.has_cm and b.has_cm:
+        found = "standalone"
+        why = ("nao ha grupo de failover entre os dois; so o WAF e sincronizado, pelo grupo %s (sync-only)" % names(waf) if waf else
+               "nao ha grupo de failover entre os dois; o grupo %s so sincroniza configuracao (sync-only)" % names(sync) if sync else
+               "nao ha grupo de failover nem de sincronismo entre os dois")
+    else:
+        found, why = "", "os device groups nao constam na configuracao lida (bigip_base.conf)"
+    warn = ""
+    if chosen and found and chosen != found:
+        warn = "O modo informado (%s) nao combina com a configuracao: %s." % (chosen, why)
+    elif not chosen and not found:
+        warn = "Nao foi possivel saber se os F5 sao standalone ou cluster: %s. Informe com --modo." % why
+    return {"mode": chosen or found, "how": "informado" if chosen else "detectado" if found else "", "why": why, "warn": warn}
+
+
+def repeated_ips(a, b, mode):
+    """Enderecos do proprio F5 (VS, self IP, SNAT, NAT, gerencia) presentes nos dois equipamentos. Membros de pool nao contam."""
+    def owned(cfg):
+        out = {}
+        def put(ip, part, kind, name, floating, vs=""):
+            addr, _, rd = ip.partition("%")
+            try:
+                x = ipaddress.ip_address(addr)
+            except ValueError:
+                return  # any, nome ou vazio
+            if x.is_unspecified or x.is_loopback or x.is_multicast:
+                return
+            out.setdefault(str(x), []).append({"text": ("%s %s" % (kind, name)).strip(), "floating": floating, "vs": vs,
+                                                "rd": rd or cfg.partition_rd.get(part, "0")})
+        for name, v in sorted(cfg.virtuals.items()):
+            if v["mask"] not in ("", "any", "255.255.255.255", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"):
+                continue  # VS de rede: nao e um endereco do F5
+            notes = [n for n, on in (("desabilitado", v["disabled"]), ("ARP desligado", v["ip"] in cfg.arp_off)) if on]
+            put(v["ip"], part_of(name), "VS", "%s:%s%s" % (short(name), v["port"] if v["port"] not in ("", "0") else "*",
+                                                            " (%s)" % ", ".join(notes) if notes else ""), True, "vs:" + name)
+        for kind, name, ip, floating in cfg.own_ips:
+            put(ip, part_of(name), kind, short(name), floating)
+        return out
+    oa, ob, rows = owned(a), owned(b), []
+    for ip in sorted(set(oa) & set(ob), key=lambda i: (ipaddress.ip_address(i).version, int(ipaddress.ip_address(i)))):
+        ua, ub = oa[ip], ob[ip]
+        rds = {u["rd"] for u in ua}, {u["rd"] for u in ub}
+        level, note = "alta", "cada F5 precisa do seu proprio IP"
+        if mode == "cluster":
+            fixed = [u for u in ua + ub if not u["floating"]]
+            level, note = ("alta", "endereco fixo de cada F5: nao pode repetir nem em cluster") if fixed else ("", "esperado em cluster: o IP acompanha o F5 ativo")
+        elif not mode:
+            level, note = "verificar", "problema se os F5 forem standalone"
+        if level == "alta" and not rds[0] & rds[1]:
+            level, note = "media", "route domains diferentes (%s e %s): confira se as redes sao isoladas" % ("/".join(sorted(rds[0])), "/".join(sorted(rds[1])))
+        rows.append({"ip": ip, "a": [u["text"] for u in ua], "b": [u["text"] for u in ub], "level": level, "note": note,
+                     "vs": sorted({u["vs"] for u in ua + ub if u["vs"]})})
+    return rows
+
+
+def compare_vs(ba, bb, mode=None):
     """Situacao de cada VS (igual, dif, soA, soB), contando os objetos que ele usa. IP diferente conta como igual."""
     objects = compare_objects(ba.cfg, bb.cfg)
     text = lambda k: "|".join(k)
@@ -1757,7 +1856,8 @@ def compare_vs(ba, bb):
         out.append({"id": "vs:" + vname, "status": st, "objects": [text(me)] + [text(k) for k in used]})
     prefixes = {"ltm rule": "irule:", "ltm pool": "pool:", "ltm policy": "pol:", "asm policy": "waf:", "security firewall policy": "afm:",
                 "security ip-intelligence policy": "ipi:", "ltm virtual": "vs:"}
-    return {"vs": out, "objects": {text(k): dict(r, kind=k[0].split(" ", 1)[1] if k[0] != "asm policy" else "politica WAF", name=short(k[1]))
+    rel = relation(ba.cfg, bb.cfg, mode)
+    return {"vs": out, "relation": rel, "repeated": repeated_ips(ba.cfg, bb.cfg, rel["mode"]), "objects": {text(k): dict(r, kind=k[0].split(" ", 1)[1] if k[0] != "asm policy" else "politica WAF", name=short(k[1]))
                                    for k, r in objects.items() if r["status"] != "igual" or any(text(k) in v["objects"] for v in out)},
             "nodes": {prefixes[k[0]] + k[1]: text(k) for k in objects if k[0] in prefixes}}
 
@@ -2876,6 +2976,9 @@ h1{font-size:15px;margin:0 0 4px}
 #cmp table.dif td{width:50%;font:11.5px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap}
 .st{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:8px;margin:2px 4px 0 0;font-weight:600}
 .st.igual{background:#e5f6e6;color:#1b5e20}.st.ip{background:#eceff1;color:#455a64;font-weight:400}.st.dif{background:#ffe0b2;color:#8a3c00}
+.st.dup{background:#c62828;color:#fff}
+#cmp .box{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px;margin:12px 0;font-size:13px}
+#cmp .box.bad{border-color:#c62828;background:#fff5f5}
 .st.soA,.st.soB{background:#eadcf8;color:#5b1a8b}
 #duo{display:none;flex:1;min-height:0;grid-template-columns:1fr 1fr}
 #duo.on{display:grid}
@@ -2933,7 +3036,7 @@ a{color:#1a73e8}
       <label>Direcao <select id="optDir"><option value="LR">esq. &rarr; dir.</option><option value="TB">cima &darr; baixo</option></select></label>
     </div>
   </header>
-  <div class="opts" id="cmpFilter" style="display:none;padding:0 12px 6px">Mostrar <select id="optSt"><option value="">todos</option><option value="x">com diferenca</option><option value="dif">diferentes</option><option value="so">so em um equipamento</option><option value="igual">iguais</option></select></div>
+  <div class="opts" id="cmpFilter" style="display:none;padding:0 12px 6px">Mostrar <select id="optSt"><option value="">todos</option><option value="x">com diferenca</option><option value="dup">com IP repetido</option><option value="dif">diferentes</option><option value="so">so em um equipamento</option><option value="igual">iguais</option></select></div>
   <div id="list"></div>
   <div id="alerts"></div>
 </aside>
@@ -3019,7 +3122,7 @@ a{color:#1a73e8}
     {selector: 'edge[kind = "afm"], edge[kind = "staged"]', style: {'line-color': '#00838f', 'target-arrow-color': '#00838f'}},
     {selector: 'edge[kind = "staged"]', style: {'line-style': 'dashed'}},
     {selector: 'edge[kind = "seq"]', style: {'width': 3.5, 'line-color': '#1a73e8', 'target-arrow-color': '#1a73e8', 'arrow-scale': 1.3}},
-    ...[['dif', '#fb8c00'], ['so', '#8e24aa']].map(v => ({selector: 'node[st = "' + v[0] + '"]', style: {'underlay-color': v[1], 'underlay-opacity': 0.38, 'underlay-padding': 9}})),
+    ...[['dup', '#e53935'], ['dif', '#fb8c00'], ['so', '#8e24aa']].map(v => ({selector: 'node[st = "' + v[0] + '"]', style: {'underlay-color': v[1], 'underlay-opacity': 0.38, 'underlay-padding': 9}})),
     {selector: '.faded', style: {'opacity': 0.18}}
   ];
   const canvas = sel => cytoscape({container: $(sel), style: style, autounselectify: true, wheelSensitivity: 0.25, minZoom: 0.03, maxZoom: 3});
@@ -3224,6 +3327,11 @@ a{color:#1a73e8}
     return rows;
   }
 
+  // IPs que nao podem estar nos dois F5; dupOf devolve os de um VS
+  const DUPS = CMP ? CMP.repeated.filter(r => r.level) : [];
+  const dupOf = id => DUPS.filter(r => r.vs.includes(id));
+  const dupTag = id => dupOf(id).length ? '<span class="st dup">IP repetido</span>' : '';
+  const dupRow = r => '<tr><td><b>' + esc(r.ip) + '</b><br>' + tag(r.level, r.level) + '</td><td>' + esc(r.a.join('\n')).replace(/\n/g, '<br>') + '</td><td>' + esc(r.b.join('\n')).replace(/\n/g, '<br>') + '</td><td>' + esc(r.note) + '</td></tr>';
   const inDev = (k, id) => DEV[k].data.vsList.find(v => v.id === id);
   // mesmo IP:porta com outro nome no outro equipamento
   const twin = (k, id) => { const v = inDev(k, id); return v && DEV[k === 'a' ? 'b' : 'a'].data.vsList.find(w => w.dest === v.dest && w.id !== id); };
@@ -3247,13 +3355,14 @@ a{color:#1a73e8}
     ['a', 'b'].forEach(k => {
       const v = inDev(k, id), side = k === 'a' ? 'L' : 'R', host = DEV[k].data.meta.ident;
       has[k] = !!v;
-      $('#cap' + side).innerHTML = '<b>' + k.toUpperCase() + '</b> \u00b7 ' + esc(/^nao informado/.test(host[0][1]) ? host[3][1] : host[0][1]) + (v ? ' \u00b7 ' + esc(v.dest) + (v.disabled ? ' (desabilitado)' : '') : '');
+      $('#cap' + side).innerHTML = '<b>' + k.toUpperCase() + '</b> \u00b7 ' + esc(/^nao informado/.test(host[0][1]) ? host[3][1] : host[0][1]) + (v ? ' \u00b7 ' + esc(v.dest) + (v.disabled ? ' (desabilitado)' : '') + ' ' + dupTag(id) : '');
       $('#no' + side).textContent = v ? '' : 'Este VS nao existe no equipamento ' + k.toUpperCase() + (twin(k === 'a' ? 'b' : 'a', id) ? ' (' + twinText(k === 'a' ? 'b' : 'a', id) + ')' : '');
       use(k);
       t[k] = v ? flowTree(id, o) : null;
       duo[k].elements().remove();
     });
     if (has.a && has.b) { const vs = [t.a.vs, t.b.vs]; vs[0].kids = []; vs[1].kids = []; markPair(vs[0], vs[1]); }
+    if (dupOf(id).length) ['a', 'b'].forEach(k => { if (t[k]) t[k].vs.st = 'dup'; });
     const rows = has.a && has.b ? alignSteps(t.a.steps, t.b.steps) : (t.a || t.b).steps.map(s => has.a ? [s, null] : [null, s]);
     const grid = gridFor(rows, o);
     ['a', 'b'].forEach((k, i) => {
@@ -3290,8 +3399,9 @@ a{color:#1a73e8}
 
   function vsCompareHtml(id) {
     const c = CMP.vs.find(v => v.id === id), infos = ['a', 'b'].map(k => inDev(k, id) ? DEV[k].N.get(id).info : null);
-    let h = '<h2>' + esc((inDev('a', id) || inDev('b', id)).name) + ' ' + stTag(c.status) + '</h2>' +
-      '<p class="meta">Laranja: diferente. Roxo: so existe deste lado. IPs diferentes sao esperados e nao contam. Clique em um elemento para ver os detalhes.</p>';
+    let h = '<h2>' + esc((inDev('a', id) || inDev('b', id)).name) + ' ' + stTag(c.status) + dupTag(id) + '</h2>' +
+      dupOf(id).map(r => '<p>' + tag(r.level, r.level) + '<b>' + esc(r.ip) + '</b> esta nos dois F5: ' + esc(r.note) + '.<br><span class="meta">A: ' + esc(r.a.join(', ')) + '<br>B: ' + esc(r.b.join(', ')) + '</span></p>').join('') +
+      '<p class="meta">Laranja: diferente. Roxo: so existe deste lado.' + (dupOf(id).length ? ' Vermelho: IP repetido.' : '') + ' IPs diferentes sao esperados e nao contam. Clique em um elemento para ver os detalhes.</p>';
     const obs = c.objects.map(k => CMP.objects[k]).filter(x => x), diff = obs.filter(x => x.status !== 'igual' && x.status !== 'ip'), order = {dif: 0, soA: 1, soB: 1};
     h += '<h3>Configuracao: ' + (diff.length ? diff.length + ' de ' + obs.length + ' objetos nao batem' : 'os ' + obs.length + ' objetos usados batem') + '</h3>';
     diff.sort((x, y) => order[x.status] - order[y.status]).forEach(x => {
@@ -3450,12 +3560,12 @@ a{color:#1a73e8}
     const rows = CMP ? CMP.vs.map(c => { const a = inDev('a', c.id), b = inDev('b', c.id); return {id: c.id, st: c.status, sides: [a, b].filter(x => x), a: a, b: b}; })
       : D.vsList.map(v => ({id: v.id, sides: [v], a: v}));
     const items = rows.filter(r => !f || r.sides.some(v => [v.name, v.dest, v.exposure].concat(v.fqdns, v.nat).join(' ').toLowerCase().includes(f)))
-      .filter(r => !want || r.st === want || (want === 'x' && r.st !== 'igual') || (want === 'so' && r.st.indexOf('so') === 0));
+      .filter(r => !want || r.st === want || (want === 'x' && r.st !== 'igual') || (want === 'so' && r.st.indexOf('so') === 0) || (want === 'dup' && dupOf(r.id).length));
     const badges = v => v.layers.map(l => tag(l[1], (l[0].indexOf('WAF') === 0 ? 'WAF ' : 'AFM ') + ST[l[1]])).join('');
     $('#list').innerHTML = items.map(r => {
       const v = r.sides[0], w = r.sides[1], same = w && w.dest === v.dest;
       return '<div class="vs' + (r.id === current ? ' active' : '') + (r.sides.every(x => x.disabled) ? ' off' : '') + '" data-id="' + esc(r.id) + '">' +
-        '<div class="n">' + esc(v.name) + '</div>' + (r.st ? stTag(r.st) : '') + '<div class="d">' + (w && !same ? 'A: ' + esc(v.dest) + '<br>B: ' + esc(w.dest) : esc(v.dest)) +
+        '<div class="n">' + esc(v.name) + '</div>' + (r.st ? stTag(r.st) + dupTag(r.id) : '') + '<div class="d">' + (w && !same ? 'A: ' + esc(v.dest) + '<br>B: ' + esc(w.dest) : esc(v.dest)) +
         (v.exposure ? ' \u00b7 ' + esc(v.exposure) : '') + (v.fqdns.length ? ' \u00b7 ' + esc(v.fqdns.join(', ')) : '') + '</div>' +
         (w && badges(v) !== badges(w) ? 'A ' + badges(v) + '<br>B ' + badges(w) : badges(v)) + '</div>';
     }).join('') || '<p class="meta" style="padding:0 12px">Nenhum VS encontrado.</p>';
@@ -3518,9 +3628,17 @@ a{color:#1a73e8}
       : '<div>' + esc(d.name) + '</div>';
     let h = '<h2>Comparacao entre os equipamentos</h2><table><tr><th>A</th><th>B</th></tr><tr><td>' +
       c.idents.map(i => i.map(f => esc(f[0] + ': ' + f[1])).join('<br>')).join('</td><td>') + '</td></tr></table>' +
-      '<p class="meta">Datas de criacao e alteracao sao ignoradas. Senhas e chaves aparecem mascaradas e nao sao comparadas. Objetos que mudam so no IP contam como iguais.</p>' +
+      '<!--REL--><h3>Diferencas por tipo de objeto</h3><p class="meta">Datas de criacao e alteracao sao ignoradas. Senhas e chaves aparecem mascaradas e nao sao comparadas. Objetos que mudam so no IP contam como iguais.</p>' +
       '<table><tr><th>Objeto</th><th>So em A</th><th>So em B</th><th>Diferentes</th><th>Iguais</th></tr>' +
       c.groups.map(g => '<tr><td>' + esc(g.title) + '</td><td>' + [g.onlyA.length, g.onlyB.length, g.diff.length, g.same + g.ip.length].join('</td><td>') + '</td></tr>').join('') + '</table>';
+    const R = c.relation, fine = c.repeated.filter(r => !r.level), head = '<tr><th>IP</th><th>A</th><th>B</th><th>Situacao</th></tr>';
+    const rel = '<div class="box' + (R.warn ? ' bad' : '') + '"><b>Relacao entre os equipamentos: ' + (R.mode ? esc({standalone: 'standalone', cluster: 'cluster de failover'}[R.mode]) + '</b> (' + esc(R.how) + ')' : 'nao identificada</b>') +
+      '<br>' + (R.mode === 'standalone' ? 'Cada F5 trabalha sozinho e precisa dos seus proprios IPs. O mesmo IP nos dois e um problema.' : R.mode === 'cluster' ? 'Os IPs de VS, SNAT e self IP flutuante sao compartilhados e acompanham o F5 ativo. Self IP fixo e IP de gerencia nao podem repetir.' : '') +
+      (R.warn ? '<br><b>Atencao:</b> ' + esc(R.warn) : '<br><span class="meta">Na configuracao: ' + esc(R.why) + '.</span>') + '</div>' +
+      '<h3>IPs repetidos nos dois F5 (' + DUPS.length + ')</h3>' + (DUPS.length ? '<table>' + head + DUPS.map(dupRow).join('') + '</table>' : '<p class="meta">Nenhum a corrigir.</p>') +
+      (fine.length ? '<details><summary class="meta">Repetidos e esperados (' + fine.length + ')</summary><table>' + head + fine.map(r => dupRow(r).replace(tag('', ''), '')).join('') + '</table></details>' : '') +
+      '<p class="meta">Conta VS, self IP, SNAT, NAT e IP de gerencia, mesmo com nomes diferentes. Membros de pool iguais sao normais. VS curinga (0.0.0.0) e VS de rede ficam de fora.</p>';
+    h = h.replace('<!--REL-->', () => rel);
     const by = st => c.vs.filter(v => v.status === st).length, name = v => (inDev('a', v.id) || inDev('b', v.id)).name;
     h += '<h3>Situacao de cada VS</h3><p class="meta">Conta tambem os objetos que o VS usa: pools, monitores, iRules, policies, perfis e politicas de seguranca. Clique para ver os dois fluxos lado a lado.</p><p>' +
       ['igual', 'dif', 'soA', 'soB'].map(st => stTag(st) + by(st)).join(' &nbsp; ') + '</p>' +
@@ -3630,12 +3748,12 @@ def page_data(builder):
     }
 
 
-def write_html(builder, path, title, libs_dir=None, other=None, no_config=False):
-    """other: Builder do segundo equipamento, para a comparacao."""
+def write_html(builder, path, title, libs_dir=None, other=None, no_config=False, mode=None):
+    """other: Builder do segundo equipamento, para a comparacao; mode: standalone, cluster ou None (deduz)."""
     data = page_data(builder)
     if other:
         data["other"] = page_data(other)
-        cmp_ = data["compare"] = dict(compare_vs(builder, other), idents=[ident_fields(builder.cfg), ident_fields(other.cfg)],
+        cmp_ = data["compare"] = dict(compare_vs(builder, other, mode), idents=[ident_fields(builder.cfg), ident_fields(other.cfg)],
                                       groups=compare(builder.cfg, other.cfg), details=not no_config)
         if no_config:
             for d in [d for grp in cmp_["groups"] for d in grp["diff"] + grp["ip"]] + list(cmp_["objects"].values()):
@@ -3727,6 +3845,8 @@ def main(argv=None):
     ap.add_argument("inputs", nargs="+", help="qkview, bigip.conf ou diretorio")
     ap.add_argument("-o", "--output", help="arquivo HTML de saida (padrao: f5_fluxo_<hostname>_<data>.html)")
     ap.add_argument("--comparar", metavar="ARQ", help="segundo equipamento, para comparar com a entrada (qkview, bigip.conf ou diretorio)")
+    ap.add_argument("--modo", choices=("standalone", "cluster"), help="relacao entre os dois F5 comparados (padrao: deduz dos device groups). "
+                    "Em standalone, IP igual nos dois e apontado como problema")
     ap.add_argument("--anonimizar", action="store_true", help="troca nomes, IPs, hosts e certificados por valores ficticios")
     ap.add_argument("--sem-config", action="store_true", help="omite a configuracao bruta e o codigo das iRules")
     ap.add_argument("--title", default="Fluxo das aplicacoes F5")
@@ -3777,7 +3897,7 @@ def main(argv=None):
                 n["info"].pop(k, None)
     name = file_id(cfg)
     a.output = a.output or "f5_fluxo%s.html" % ("_" + name if name else "")
-    write_html(b, a.output, a.title, a.libs, b2, a.sem_config)
+    write_html(b, a.output, a.title, a.libs, b2, a.sem_config, a.modo)
     if a.csv:
         write_csv(b, a.csv)
     if a.json:
@@ -3791,7 +3911,15 @@ def main(argv=None):
         print("%d regras de NAT de entrada no total" % len(vips))
     if fqdns:
         print("%d FQDNs lidos" % len(fqdns))
+    if a.modo and not other:
+        print("aviso: --modo so vale para a comparacao de dois equipamentos", file=sys.stderr)
     if other:
+        rel = relation(cfg, other, a.modo)
+        rows = repeated_ips(cfg, other, rel["mode"])
+        print("modo: %s (%s)" % (rel["mode"] or "nao identificado", rel["how"] + ": " + rel["why"] if rel["how"] == "detectado" else rel["how"] or rel["why"]))
+        if rel["warn"]:
+            print("aviso: " + rel["warn"], file=sys.stderr)
+        print("IPs do proprio F5 repetidos nos dois: %d, sendo %d a corrigir ou conferir" % (len(rows), len([r for r in rows if r["level"]])))
         for grp in compare(cfg, other):
             print("comparacao, %s: %d so em A, %d so em B, %d diferentes, %d iguais"
                   % (grp["title"], len(grp["onlyA"]), len(grp["onlyB"]), len(grp["diff"]), grp["same"] + len(grp["ip"])))

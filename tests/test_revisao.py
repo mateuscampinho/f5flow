@@ -438,6 +438,53 @@ class Comparacao(unittest.TestCase):
         self.assertIn("modo do WAF: bloqueio", r["objects"]["asm policy|/Common/waf_padrao"]["a"])
 
 
+def grupo(nome, tipo, *hosts, asm="disabled"):
+    return "cm device-group /Common/%s {\n asm-sync %s\n devices {\n%s\n }\n type %s\n}\n" % (
+        nome, asm, "\n".join("/Common/%s.exemplo.com.br { }" % h for h in hosts), tipo)
+
+
+def f5(host, *extra):
+    cfg = f5flow.F5Config()
+    cfg.load("x", "sys global-settings {\n hostname %s.exemplo.com.br\n}\ncm device /Common/%s.exemplo.com.br {\n hostname %s.exemplo.com.br\n self-device true\n}\n"
+             % (host, host, host) + grupo("device_trust_group", "sync-only", "f5a", "f5b") + "".join(extra))
+    return cfg
+
+
+class StandaloneOuCluster(unittest.TestCase):
+    def test_modo_detectado(self):
+        r = lambda ga, gb, m=None: f5flow.relation(f5("f5a", ga), f5("f5b", gb), m)
+        waf, fo = grupo("sync_waf", "sync-only", "f5a", "f5b", asm="enabled"), grupo("par", "sync-failover", "f5a", "f5b")
+        self.assertEqual((r(waf, waf)["mode"], r(waf, waf)["warn"]), ("standalone", ""))
+        self.assertIn("so o WAF e sincronizado, pelo grupo sync_waf", r(waf, waf)["why"])
+        self.assertEqual(r(waf + fo, waf + fo)["mode"], "cluster")
+        self.assertEqual(r("", "")["mode"], "standalone")
+        # cada um em um cluster com outro par: entre os dois, standalone
+        self.assertEqual(r(grupo("par", "sync-failover", "f5a", "f5c"), grupo("par", "sync-failover", "f5b", "f5d"))["mode"], "standalone")
+        self.assertIn("nao combina", r(fo, fo, "standalone")["warn"])
+        self.assertEqual(r(fo, fo, "standalone")["mode"], "standalone")
+        vazio = f5flow.relation(f5flow.F5Config(), f5flow.F5Config())
+        self.assertEqual(vazio["mode"], "")
+        self.assertIn("--modo", vazio["warn"])
+
+    A = ("ltm virtual /Common/v1 {\n destination /Common/10.0.0.1:443\n mask 255.255.255.255\n}\nltm virtual /Common/tudo {\n destination /Common/0.0.0.0:0\n mask any\n}\n"
+         "ltm virtual /Common/rede {\n destination /Common/10.8.0.0:0\n mask 255.255.0.0\n}\nnet self /Common/s1 {\n address 10.0.0.5/24\n traffic-group /Common/traffic-group-local-only\n}\n"
+         "net self /Common/flut {\n address 10.0.0.6/24\n traffic-group /Common/traffic-group-1\n}\nltm snat-translation /Common/10.0.0.7 {\n address 10.0.0.7\n}\n"
+         "sys management-ip 192.168.1.10/24 { }\nltm pool /Common/p {\n members {\n /Common/n:80 {\n address 10.0.0.99\n }\n }\n}\n")
+
+    def test_ips_repetidos(self):
+        a, b = f5("f5a", self.A), f5("f5b", self.A.replace("/Common/v1", "/Common/outro_nome"))
+        rep = lambda m: {r["ip"]: r["level"] for r in f5flow.repeated_ips(a, b, m)}
+        self.assertEqual(rep("standalone"), dict.fromkeys(["10.0.0.1", "10.0.0.5", "10.0.0.6", "10.0.0.7", "192.168.1.10"], "alta"))
+        self.assertEqual(rep("cluster"), {"10.0.0.1": "", "10.0.0.5": "alta", "10.0.0.6": "", "10.0.0.7": "", "192.168.1.10": "alta"})
+        self.assertEqual(set(rep("").values()), {"verificar"})
+        self.assertEqual(f5flow.repeated_ips(a, b, "standalone")[0]["vs"], ["vs:/Common/outro_nome", "vs:/Common/v1"])
+
+    def test_ip_de_objetos_de_tipos_diferentes_e_route_domain(self):
+        a = f5("f5a", "ltm virtual /Common/v {\n destination /Common/10.0.0.1:443\n}\nltm virtual /Common/w {\n destination /Common/10.0.0.2%1:443\n}\n")
+        b = f5("f5b", "net self /Common/s {\n address 10.0.0.1/24\n}\nltm virtual /Common/w {\n destination /Common/10.0.0.2%2:443\n}\n")
+        self.assertEqual([(r["ip"], r["level"]) for r in f5flow.repeated_ips(a, b, "standalone")], [("10.0.0.1", "alta"), ("10.0.0.2", "media")])
+
+
 class Segredos(unittest.TestCase):
     def test_mascara(self):
         for s in ('password hunter2x', 'passphrase "um dois"', ' secret $M$ab$xxxxyyyy', 'set api_key "k-998877"', 'set static::senha abc123x',
@@ -566,6 +613,8 @@ class Anonimizacao(unittest.TestCase):
         a = f5flow.Anonymizer()
         net, ip = a.text("10.55.66.0/24"), a.text("10.55.66.7%2")
         self.assertTrue(f5flow.ip_in(ip, net))
+        self.assertTrue(net.endswith(".0/24"))
+        self.assertTrue(a.text("10.55.66.5/24").endswith(".5/24"))  # self IP: dois diferentes nao podem virar o mesmo
         self.assertTrue(f5flow.ip_in(a.text("10.55.99.1"), a.text("10.55.0.0/16")))
         self.assertTrue(a.text("172.20.1.1").startswith(("172.1", "172.2", "172.3")))
         self.assertTrue(a.text("200.10.20.30").startswith("198.1"))
